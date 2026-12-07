@@ -1,0 +1,16 @@
+[package]
+name = "arena"
+version = "0.1.0"
+description = "Native engine-vs-engine match runner: PGN output, score and Elo estimate."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+chess-core = { workspace = true }
+engine = { workspace = true }
+clap = { workspace = true }
+
+[lints]
+workspace = true

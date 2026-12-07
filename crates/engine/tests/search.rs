@@ -218,3 +218,25 @@ fn candidates_list_every_move_with_exact_scores() {
         assert_eq!(c.score_cp, -reply.score_cp, "{}", c.mv);
     }
 }
+
+#[test]
+fn persistent_engine_does_not_walk_into_threefold_through_the_tt() {
+    // K+Q vs K with one engine instance thinking at every ply, as in a
+    // match. After 1.Qd3 Ke6 2.Qe4+ Kd6 3.Kf2 Kc5 4.Qe5+ Kc6 5.Ke3 Kd7
+    // 6.Kf2 Kc6 7.Ke3 Kd7, 8.Kf2 allows 8...Kc6 with a threefold
+    // repetition. A table score stored during an earlier move (when that
+    // line was no repetition yet) must not hide the draw.
+    let mut game = Game::from_fen("8/8/8/4k3/8/8/8/3QK3 w - - 0 1").unwrap();
+    let mut e = AlphaBeta::new();
+    for san in "Qd3 Ke6 Qe4+ Kd6 Kf2 Kc5 Qe5+ Kc6 Ke3 Kd7 Kf2 Kc6 Ke3 Kd7".split_whitespace() {
+        let keys = game.hash_history();
+        e.set_history(&keys[..keys.len() - 1]);
+        e.think(game.position(), Limits::depth(3), &mut |_| {});
+        game.push_san(san).unwrap();
+    }
+    let keys = game.hash_history();
+    e.set_history(&keys[..keys.len() - 1]);
+    let t = e.think(game.position(), Limits::depth(3), &mut |_| {});
+    assert_ne!(chess_core::to_san(game.position(), t.best_move), "Kf2");
+    assert!(t.score_cp > 500, "{}", t.score_cp);
+}

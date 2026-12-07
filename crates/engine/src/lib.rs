@@ -7,6 +7,7 @@
 //! * [`AlphaBeta`]: classical negamax alpha-beta with iterative deepening,
 //!   quiescence search, a transposition table and killer moves.
 //! * [`RandomEngine`]: a seeded uniformly random mover (a baseline).
+//! * [`EngineSpec`]: builds an engine from a string such as `"alphabeta"`.
 //! * [`eval`]: a tapered, hand-written evaluation whose score can be broken
 //!   down into named terms ([`eval::breakdown`]).
 //! * [`explain`]: templates that turn search data into the [`Thought`]'s
@@ -40,6 +41,7 @@ mod ordering;
 mod pst;
 mod random;
 mod search;
+mod spec;
 mod thought;
 mod tt;
 
@@ -48,6 +50,7 @@ pub use eval::{Weights, breakdown, evaluate};
 pub use limits::{Limits, StopFlag};
 pub use random::RandomEngine;
 pub use search::MATE;
+pub use spec::{EngineSpec, SpecError};
 pub use thought::{Candidate, EvalTerm, Thought};
 
 use chess_core::Position;

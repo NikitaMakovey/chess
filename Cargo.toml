@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/chess-core", "crates/engine"]
+members = ["crates/chess-core", "crates/engine", "crates/arena"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,9 @@ rust-version = "1.85"
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = "1"
 chess-core = { path = "crates/chess-core" }
+engine = { path = "crates/engine" }
+# Command-line parsing for the arena binary (native only).
+clap = { version = "4", features = ["derive"] }
 # Drop-in for `std::time::Instant` that also works on wasm32-unknown-unknown.
 web-time = "1"
 # Seeded PRNG only; no OS entropy (no getrandom), so it builds for wasm.
@@ -32,6 +35,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.engine]
+opt-level = 3
+
+[profile.dev.package.arena]
 opt-level = 3
 
 [profile.release]

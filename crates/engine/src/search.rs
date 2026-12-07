@@ -5,6 +5,9 @@
 //!   tree) scores 0 at once; a position repeating only game-history
 //!   positions (before or at the root) needs a real threefold repetition.
 //!   Only positions within the half-move-clock window are compared.
+//!   Transposition-table scores are not used at a node whose position
+//!   already occurred (they may hide a repetition: graph history
+//!   interaction); its table move still orders the moves.
 //! * Check extension: a node in check is searched one ply deeper, so the
 //!   horizon never falls on a position in check.
 //! * Quiescence: stand pat, then captures and queen promotions by MVV-LVA;
@@ -159,24 +162,30 @@ impl<'a> Search<'a> {
         if pos.is_insufficient_material() {
             return true;
         }
-        let n = self.keys.len() - 1;
-        let current = self.keys[n];
         let mut earlier = 0;
-        for back in (4..=clock.min(n)).step_by(2) {
-            let index = n - back;
-            if self.keys[index] == current {
-                // Inside the tree a single repetition is enough: the side
-                // that can repeat once can repeat again.
-                if index > self.root_index {
-                    return true;
-                }
-                earlier += 1;
-                if earlier >= 2 {
-                    return true;
-                }
+        for index in self.earlier_occurrences(clock) {
+            // Inside the tree a single repetition is enough: the side that
+            // can repeat once can repeat again.
+            if index > self.root_index {
+                return true;
+            }
+            earlier += 1;
+            if earlier >= 2 {
+                return true;
             }
         }
         false
+    }
+
+    /// Indices in `keys` of earlier occurrences of the current position
+    /// within the last `clock` half-moves (same side to move), newest first.
+    fn earlier_occurrences(&self, clock: usize) -> impl Iterator<Item = usize> + '_ {
+        let n = self.keys.len() - 1;
+        let current = self.keys[n];
+        (4..=clock.min(n))
+            .step_by(2)
+            .map(move |back| n - back)
+            .filter(move |&index| self.keys[index] == current)
     }
 
     /// Plays `mv` on `pos` and tracks the key for repetition detection.
@@ -326,7 +335,16 @@ impl<'a> Search<'a> {
         let mut tt_move = Move::NULL;
         if let Some(entry) = self.tt.probe(key) {
             tt_move = entry.mv;
-            if i32::from(entry.depth) >= depth {
+            // A stored score ignores how the position was reached. Once the
+            // position has occurred before, a further repetition may be
+            // available that the stored score does not know about (graph
+            // history interaction), so only the move is used then.
+            let repeated = || {
+                self.earlier_occurrences(usize::from(pos.halfmove_clock()))
+                    .next()
+                    .is_some()
+            };
+            if i32::from(entry.depth) >= depth && !repeated() {
                 let s = score_from_tt(i32::from(entry.score), ply);
                 let cutoff = match entry.bound {
                     Bound::Exact => true,

@@ -5,8 +5,8 @@ an AI or watch two AIs play each other while the UI shows *how each one thinks*:
 broken down by term, the candidate moves it rejected and why, the line it expects, and how
 it reads its opponent. The point is explainability, not playing strength.
 
-> **Status:** milestone 1 of 6 is done (the `chess-core` rules library); milestone 2 (the
-> `engine` crate) is in progress. The arena, web UI and worker come in later milestones.
+> **Status:** milestones 1–3 of 6 are done (the `chess-core` rules library, the `engine` crate
+> and the `arena` match runner). The web UI and worker come in later milestones.
 
 ## Workspace
 
@@ -14,12 +14,13 @@ it reads its opponent. The point is explainability, not playing strength.
 chess/
 ├─ crates/
 │  ├─ chess-core/   # rules only: no UI, no engine. Pure, deterministic, wasm-compatible
-│  └─ engine/       # Engine trait, Thought, eval with breakdown, alpha-beta, random
+│  ├─ engine/       # Engine trait, Thought, eval with breakdown, alpha-beta, random
+│  └─ arena/        # native engine-vs-engine match runner (CLI)
 ├─ .github/workflows/ci.yml
 └─ README.md
 ```
 
-Planned: `arena` (native engine-vs-engine CLI), `web` (Leptos CSR app), `worker` (Web Worker entry).
+Planned: `web` (Leptos CSR app), `worker` (Web Worker entry).
 
 ## chess-core
 
@@ -47,11 +48,66 @@ UCI and PGN parsers return errors instead of panicking on hostile input.
 | `limits` | `Limits { max_depth, max_time_ms, max_nodes }`, `Limits::for_level(1..=10)`, `StopFlag` |
 | `thought` | `Thought`, `EvalTerm`, `Candidate` (serde) |
 | `eval`, `pst` | Tapered evaluation with a per-term breakdown (material, piece placement, mobility, king safety, pawn structure, bishop pair, rook on open file) and percentage `Weights` |
-| `search`, `tt`, `ordering` | Fail-soft negamax alpha-beta, quiescence, check extension, repetition (in-tree 2-fold, game-history 3-fold) / 50-move / insufficient-material draws; transposition table (16 MB default); TT move, MVV-LVA, killers |
+| `search`, `tt`, `ordering` | Fail-soft negamax alpha-beta, quiescence, check extension, repetition (in-tree 2-fold, game-history 3-fold) / 50-move / insufficient-material draws; transposition table (16 MB default; no score cutoffs at already-repeated positions); TT move, MVV-LVA, killers |
 | `alphabeta`, `random` | `AlphaBeta` (iterative deepening, streams a `Thought` per iteration) and `RandomEngine` (seeded) |
+| `spec` | `EngineSpec`: engine factory from a string (`random`, `alphabeta`, `alphabeta:<personality>`; no personalities exist yet), `build()` / `build_with_seed(seed)` |
 | `explain` | Template explanations built from search data: candidate reasons (term deltas along each line, material lost, mates, checks, threats), one-line summary, opponent read; shared term-to-phrase mapping |
 
 Time is read through `web-time`, since `std::time::Instant` panics on `wasm32-unknown-unknown`.
+
+## arena
+
+A native match runner in the style of cutechess-cli: it plays engine-vs-engine games on several
+threads, writes them to PGN with per-move engine comments and prints the score with an Elo
+difference estimate. It is used to check that engine changes help and that levels are ordered
+by strength.
+
+```sh
+cargo run --release -p arena -- --white alphabeta --black random --games 20 --level 3
+cargo run --release -p arena -- --white alphabeta --black alphabeta --games 20 \
+    --white-level 3 --black-level 5 --pgn levels.pgn
+```
+
+* **Engines:** `--white` is engine A and `--black` engine B, given as engine specs (`random`,
+  `alphabeta`). Games are played in pairs from the same opening with colors swapped, so A plays
+  White in odd-numbered games. Results are reported from A's point of view.
+* **Limits per move:** `--time 200ms|1s|1.5s|250`, `--depth N`, `--nodes N` (combinable), or
+  `--level 1..10` (`Limits::for_level`). Default: level 5. `--white-level` / `--black-level`
+  override the shared limit for one engine.
+* **Openings:** 16 built-in main lines (Italian, Ruy Lopez, Najdorf, French, Caro-Kann, QGD,
+  King's Indian, English, ...), assigned round-robin to game pairs, or `--openings FILE` with one
+  FEN or SAN move sequence per line (`#` comments; move numbers and a trailing result token are
+  ignored, PGN `{}` comments are not supported). Without them deterministic engines would
+  replay the same game.
+* **Other options:** `--games N` (default 2), `--concurrency N` (default: CPU count), `--pgn PATH`
+  (default `arena.pgn`), `--seed N` (seeds the random engine per game), `--max-plies N` (default
+  400, opening moves included, then the game is adjudicated a draw), `--quiet`.
+* **PGN:** one entry per game in game-number order, with `Round`, `White`/`Black` (engine specs),
+  `TimeControl "-"` (no clock: limits are per move), `WhiteLimits`/`BlackLimits` (e.g.
+  `"depth=3 movetime=600ms"`), `Opening`, `PlyCount` and `Termination` (`normal`,
+  `adjudication`, `rules infraction`) tags. Engine moves carry cutechess-style comments, score from
+  the mover's point of view in pawns (or `+M3`), depth and time, followed by the engine's
+  summary: `{+0.80/3 0.00s; White is better (+0.8); White plans O-O and d3; ...}`. Opening moves
+  have no comment. An adjudication note is appended to the last move's comment
+  (`..., Draw by adjudication after 400 plies}`).
+* **Statistics** (cutechess-cli formulas): score `(W + D/2)/N`, Elo `-400·log10(1/s − 1)`, a 95 %
+  margin from the trinomial variance of the per-game score, LOS `½(1 + erf((W − L)/√(2(W + L))))`
+  and the draw ratio. A margin is `inf` when the interval reaches a 0 % or 100 % score.
+
+Sample output (`--white alphabeta --black alphabeta --games 20 --white-level 1 --black-level 2`):
+
+```
+Match: alphabeta (depth=1 movetime=200ms) vs alphabeta (depth=2 movetime=400ms), 20 games, concurrency 8, 16 openings
+Game 5/20: alphabeta vs alphabeta 0-1 (checkmate, 102 plies) [opening: Scotch Game]
+Score of alphabeta vs alphabeta: 0 - 1 - 0  [0.000] 1
+...
+Score of alphabeta vs alphabeta: 1 - 16 - 3  [0.125] 20
+Results by color: White wins 7, Black wins 10, Draws 3
+Elo difference: -338.0 +/- 325.3
+LOS: 0.0 %
+Draw ratio: 15.0 %
+PGN written to arena.pgn
+```
 
 ## Running locally
 
