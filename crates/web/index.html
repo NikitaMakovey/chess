@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Explainable Chess</title>
+    <link rel="icon" href="data:," />
+    <link data-trunk rel="css" href="style.css" />
+    <link data-trunk rel="rust" href="Cargo.toml" data-type="main" data-bin="web"
+          data-cargo-profile-release="wasm-release" />
+    <link data-trunk rel="rust" href="../worker/Cargo.toml" data-type="worker"
+          data-bin="engine-worker" data-bindgen-target="no-modules" data-loader-shim />
+  </head>
+  <body></body>
+</html>

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/chess-core", "crates/engine", "crates/arena"]
+members = ["crates/chess-core", "crates/engine", "crates/arena", "crates/worker", "crates/web"]
 
 [workspace.package]
 edition = "2024"
@@ -12,12 +12,19 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 serde_json = "1"
 chess-core = { path = "crates/chess-core" }
 engine = { path = "crates/engine" }
+worker = { path = "crates/worker" }
 # Command-line parsing for the arena binary (native only).
 clap = { version = "4", features = ["derive"] }
 # Drop-in for `std::time::Instant` that also works on wasm32-unknown-unknown.
 web-time = "1"
 # Seeded PRNG only; no OS entropy (no getrandom), so it builds for wasm.
 rand = { version = "0.9", default-features = false, features = ["small_rng"] }
+# Wire codec for the messages between the UI and the engine worker.
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+# Browser bindings (the web app and the engine worker).
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = "0.3"
 
 [workspace.lints.rust]
 missing_docs = "warn"
@@ -42,3 +49,13 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
+
+# Size-optimised build of the web app's wasm (the Leptos book's "Optimizing
+# WASM binary size" settings). Trunk uses it for `trunk build --release` via
+# `data-cargo-profile-release` in crates/web/index.html. The engine worker
+# keeps the plain release profile for search speed.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1

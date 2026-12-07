@@ -1,0 +1,7 @@
+# Trunk configuration: `trunk serve` for development, `trunk build --release`
+# for the static site in `dist/`.
+[build]
+target = "index.html"
+dist = "dist"
+# Relative asset URLs, so `dist/` can be served from any path.
+public_url = "./"

@@ -1,0 +1,31 @@
+[package]
+name = "web"
+version = "0.1.0"
+description = "Explainable Chess in the browser: Leptos (CSR) app built with Trunk."
+edition.workspace = true
+license.workspace = true
+# Leptos 0.8.23 needs Rust 1.88 (the rest of the workspace builds on 1.85).
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+chess-core = { workspace = true }
+engine = { workspace = true }
+worker = { workspace = true }
+leptos = { version = "0.8.23", features = ["csr"] }
+console_error_panic_hook = "0.1"
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = [
+    "Blob",
+    "BlobPropertyBag",
+    "DomRect",
+    "Element",
+    "HtmlAnchorElement",
+    "KeyboardEvent",
+    "PointerEvent",
+    "Url",
+] }
+
+[lints]
+workspace = true

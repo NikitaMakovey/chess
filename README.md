@@ -5,8 +5,10 @@ an AI or watch two AIs play each other while the UI shows *how each one thinks*:
 broken down by term, the candidate moves it rejected and why, the line it expects, and how
 it reads its opponent. The point is explainability, not playing strength.
 
-> **Status:** milestones 1–3 of 6 are done (the `chess-core` rules library, the `engine` crate
-> and the `arena` match runner). The web UI and worker come in later milestones.
+> **Status:** milestones 1–4 of 6 are done: the `chess-core` rules library, the `engine` crate,
+> the `arena` match runner, and the web app's Play mode (board, play against the AI through a
+> Web Worker, move list, PGN export). Watch mode, the thinking panel, the eval graph and deployment
+> come in later milestones.
 
 ## Workspace
 
@@ -15,12 +17,13 @@ chess/
 ├─ crates/
 │  ├─ chess-core/   # rules only: no UI, no engine. Pure, deterministic, wasm-compatible
 │  ├─ engine/       # Engine trait, Thought, eval with breakdown, alpha-beta, random
-│  └─ arena/        # native engine-vs-engine match runner (CLI)
+│  ├─ arena/        # native engine-vs-engine match runner (CLI)
+│  ├─ worker/       # Web Worker that runs the engine, and its message protocol
+│  └─ web/          # Leptos (client-side rendered) app, built with Trunk
+├─ assets/pieces/   # the project's own piece SVGs (see the license file there)
 ├─ .github/workflows/ci.yml
 └─ README.md
 ```
-
-Planned: `web` (Leptos CSR app), `worker` (Web Worker entry).
 
 ## chess-core
 
@@ -109,9 +112,81 @@ Draw ratio: 15.0 %
 PGN written to arena.pgn
 ```
 
+## Web app
+
+The app runs entirely in the browser; there is no backend. It is a [Leptos](https://leptos.dev)
+app with client-side rendering, built with [Trunk](https://trunkrs.dev). The engine runs in a
+dedicated Web Worker (a second wasm module), so the UI never freezes while the AI thinks.
+
+**Play mode:** choose your color (White, Black or random), the AI engine (`alphabeta` or
+`random`) and its level (1–10); changes apply to the next game. Move by drag-and-drop or by
+clicking a piece and then a target square. The board shows legal-move dots, the last move, the
+selected piece and check, and offers a promotion picker. Undo takes back the AI's reply and your
+move. Click a move in the list (or use ←/→) to view an earlier position. Export PGN downloads the
+game with the AI's thought for each of its moves as a comment, in the same style as the arena:
+`{+0.35/8 0.21s; summary}`.
+
+### How it fits together
+
+| Crate | Role |
+|---|---|
+| `chess-core` | Rules: move legality and highlights, SAN for the move list, game outcome, PGN export |
+| `engine` | `AlphaBeta` / `RandomEngine`, `Limits::for_level`, `Thought` (serde) |
+| `worker` | The worker's entry point and its `Session` (engine state between requests); the `ToWorker` / `FromWorker` messages; `EngineWorker`, the UI's handle to a worker |
+| `web` | The Leptos components (board, top bar, status, move list, controls), the game model and the engine client |
+
+Message flow between the UI and the worker (serde types, postcard-encoded, sent with
+`postMessage`):
+
+```
+ UI thread (web)                                  Web Worker (worker)
+ ───────────────                                  ───────────────────
+ EngineWorker::spawn ──── loads engine-worker_loader.js ───▶ run()
+                     ◀────────────── Ready ───────────────── (requests are queued until then)
+ your move → ToWorker::Think { id, fen, history,
+                               engine, limits, seed } ─────▶ Session::handle → engine.think
+                     ◀── FromWorker::Update { id, thought }   (one per completed depth)
+                     ◀── FromWorker::Done   { id, thought }   (or Error { id, message })
+ play thought.best_move,
+ keep the thought for the PGN comment
+```
+
+* Every request carries an `id`; the UI ignores replies to a request it no longer waits for.
+* A search runs synchronously inside the worker, so undo or a new game during a search cancels
+  it by terminating the worker (`Worker.terminate()`); a fresh one is started for the next request.
+* If the worker fails to load, crashes, or does not answer within the search's time limit plus
+  15 s, the UI shows an error banner; Undo or New game then starts a fresh worker.
+
+### Run it locally
+
+Requires [Trunk](https://trunkrs.dev) and the `wasm32-unknown-unknown` target (the target is
+already listed in `rust-toolchain.toml`, so rustup installs it automatically):
+
+```sh
+cargo install trunk --locked
+rustup target add wasm32-unknown-unknown   # only if you do not use rust-toolchain.toml
+
+cd crates/web
+trunk serve --open                         # dev server with live reload, http://127.0.0.1:8080
+```
+
+### Build
+
+```sh
+cd crates/web
+trunk build --release                      # static site in crates/web/dist/
+```
+
+`dist/` contains `index.html`, the app (`web-*.js`, `web-*_bg.wasm`), the worker
+(`engine-worker.js`, `engine-worker_bg.wasm`, `engine-worker_loader.js`) and the CSS. Asset
+URLs are relative, so the folder can be served from any path of any static host. The app's wasm
+is built with the size-optimised `wasm-release` profile (the Leptos book's settings); the worker
+uses the normal release profile for search speed. Trunk runs `wasm-opt` on both.
+
 ## Running locally
 
-Requires stable Rust (edition 2024, MSRV 1.85).
+Requires stable Rust (edition 2024). MSRV is 1.85 for the libraries and the arena, 1.88 for the
+`web` crate (Leptos 0.8).
 
 ```sh
 cargo test --workspace                  # includes all mandatory perft suites (~10 s)
@@ -127,7 +202,7 @@ cargo run --release -p chess-core --bin perft -- --fen "8/2p5/3p4/KP5r/1R3p1k/8/
 Named positions: `startpos`, `kiwipete`, `pos3`, `pos4`, `pos5`, `pos6`. `--divide` prints
 `e2e4: 20` lines that can be diffed against Stockfish's `go perft`.
 
-The web app (`trunk serve`), build and deploy instructions will be added with milestones 4–6.
+The web app has its own instructions [above](#web-app). Deploy instructions come with milestone 6.
 
 ## License
 

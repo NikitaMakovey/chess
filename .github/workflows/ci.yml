@@ -35,3 +35,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p chess-core --lib --release --target wasm32-unknown-unknown
       - run: cargo build -p engine --lib --release --target wasm32-unknown-unknown
+      - run: cargo build -p worker --release --target wasm32-unknown-unknown
+
+  web:
+    name: web (trunk build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: jetli/trunk-action@v0.5.1
+        with:
+          version: v0.22.2
+      - run: cargo clippy -p web -p worker --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - run: trunk build --release
+        working-directory: crates/web

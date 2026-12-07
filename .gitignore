@@ -1,3 +1,7 @@
 /target
 # Default output of the arena CLI
 /arena.pgn
+# Trunk output of the web app
+/crates/web/dist
+# Playwright MCP output from browser testing
+/.playwright-mcp

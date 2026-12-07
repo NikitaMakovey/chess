@@ -22,19 +22,10 @@ use engine::Thought;
 
 use crate::runner::{GameRecord, Termination, limits_label};
 
-/// The comment for an engine move: `+0.35/8 0.21s; <summary>`.
+/// The comment for an engine move: `+0.35/8 0.21s; <summary>` (see
+/// [`Thought::pgn_comment`]).
 pub fn move_comment(thought: &Thought, elapsed: Duration) -> String {
-    let score = match thought.mate_in {
-        Some(n) if n > 0 => format!("+M{n}"),
-        Some(n) => format!("-M{}", -n),
-        None => format!("{:+.2}", f64::from(thought.score_cp) / 100.0),
-    };
-    let head = format!("{score}/{} {:.2}s", thought.depth, elapsed.as_secs_f64());
-    if thought.summary.is_empty() {
-        head
-    } else {
-        format!("{head}; {}", thought.summary)
-    }
+    thought.pgn_comment(elapsed)
 }
 
 /// The PGN text of a finished game, with all tags set.

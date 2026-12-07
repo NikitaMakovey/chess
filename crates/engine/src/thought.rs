@@ -1,5 +1,7 @@
 //! The engine's report about a search: [`Thought`].
 
+use core::time::Duration;
+
 use chess_core::Move;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,38 @@ pub struct Thought {
     /// One-line summary: score bucket, the side to move's first moves of the
     /// principal variation and the largest breakdown term.
     pub summary: String,
+}
+
+impl Thought {
+    /// The PGN comment for the move this thought chose, cutechess-cli
+    /// style: score from the mover's point of view in pawns (or
+    /// `+M3`/`-M2`), depth and `elapsed` time, then the summary, e.g.
+    /// `+0.35/8 0.21s; White is slightly better`. Shared by the arena and
+    /// the web app's PGN export.
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use chess_core::Position;
+    /// use engine::{AlphaBeta, Engine, Limits};
+    ///
+    /// let pos = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1").unwrap();
+    /// let thought = AlphaBeta::new().think(&pos, Limits::depth(3), &mut |_| {});
+    /// let comment = thought.pgn_comment(Duration::from_millis(210));
+    /// assert!(comment.starts_with("+M1/3 0.21s"));
+    /// ```
+    pub fn pgn_comment(&self, elapsed: Duration) -> String {
+        let score = match self.mate_in {
+            Some(n) if n > 0 => format!("+M{n}"),
+            Some(n) => format!("-M{}", -n),
+            None => format!("{:+.2}", f64::from(self.score_cp) / 100.0),
+        };
+        let head = format!("{score}/{} {:.2}s", self.depth, elapsed.as_secs_f64());
+        if self.summary.is_empty() {
+            head
+        } else {
+            format!("{head}; {}", self.summary)
+        }
+    }
 }
 
 /// One term of the evaluation, with each side's contribution in centipawns
