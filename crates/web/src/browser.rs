@@ -1,5 +1,5 @@
-//! Small browser helpers (wasm only at run time): randomness, today's date
-//! and file download.
+//! Small browser helpers (wasm only at run time): randomness, the clock,
+//! today's date and file download.
 
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -12,6 +12,11 @@ pub fn random_u64() -> u64 {
 /// A fair coin flip.
 pub fn coin() -> bool {
     js_sys::Math::random() < 0.5
+}
+
+/// Milliseconds since the epoch (`Date.now()`), for pacing Watch mode.
+pub fn now_ms() -> f64 {
+    js_sys::Date::now()
 }
 
 /// Today's local date as `(year, month 1..=12, day)`.

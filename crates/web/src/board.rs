@@ -1,5 +1,5 @@
-//! The SVG board (click-click and drag-and-drop with pointer events) and
-//! the promotion picker.
+//! The SVG board (click-click and drag-and-drop with pointer events, and
+//! the thinking arrows) and the promotion picker.
 //!
 //! The board is drawn in a `0 0 800 800` view box, 100 units per square.
 
@@ -11,6 +11,7 @@ use wasm_bindgen::JsCast;
 use crate::app::AppCtx;
 use crate::model::{Action, GameState};
 use crate::pieces;
+use crate::thinking::{self, Arrow, ArrowKind};
 
 /// Size of one square in view-box units.
 const SQ: f64 = 100.0;
@@ -18,6 +19,48 @@ const SQ: f64 = 100.0;
 const DRAG_THRESHOLD: f64 = 8.0;
 /// Width of the ring around the selected square (view-box units).
 const SELECTED_RING: f64 = 9.0;
+
+/// Arrow geometry (view-box units): shaft widths, head length and width.
+const BEST_SHAFT: f64 = 15.0;
+const THREAT_SHAFT: f64 = 10.0;
+const HEAD_LEN: f64 = 34.0;
+const HEAD_WIDTH: f64 = 42.0;
+/// The tip stops this far before the target square's center.
+const TIP_INSET: f64 = 14.0;
+
+/// The shaft (line end points) and head (triangle points) of an arrow
+/// between the centers of `from` and `to`.
+fn arrow_geometry(arrow: Arrow, flipped: bool) -> ((f64, f64, f64, f64), String) {
+    let center = |sq| {
+        let (x, y) = square_origin(sq, flipped);
+        (x + SQ / 2.0, y + SQ / 2.0)
+    };
+    let ((x1, y1), (x2, y2)) = (center(arrow.from), center(arrow.to));
+    let len = (x2 - x1).hypot(y2 - y1).max(1.0);
+    let (ux, uy) = ((x2 - x1) / len, (y2 - y1) / len);
+    let (tx, ty) = (x2 - ux * TIP_INSET, y2 - uy * TIP_INSET);
+    let (bx, by) = (tx - ux * HEAD_LEN, ty - uy * HEAD_LEN);
+    let (px, py) = (-uy * HEAD_WIDTH / 2.0, ux * HEAD_WIDTH / 2.0);
+    let head = format!(
+        "{tx:.1},{ty:.1} {:.1},{:.1} {:.1},{:.1}",
+        bx + px,
+        by + py,
+        bx - px,
+        by - py
+    );
+    // The shaft starts a little off the piece's center and ends inside the
+    // head.
+    let start = 18.0_f64.min(len / 4.0);
+    (
+        (
+            x1 + ux * start,
+            y1 + uy * start,
+            bx + ux * 2.0,
+            by + uy * 2.0,
+        ),
+        head,
+    )
+}
 
 /// A piece being pressed or dragged.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -105,6 +148,16 @@ pub fn Board() -> impl IntoView {
     });
     let interactive = Memo::new(move |_| state.with(GameState::can_move));
     let human = Memo::new(move |_| state.with(GameState::human));
+    // Arrows only where the thinking is shown (Watch mode and review),
+    // never as hints during a Play game.
+    let arrows = Memo::new(move |_| {
+        ctx.shown.with(|shown| {
+            shown
+                .as_ref()
+                .map(|st| thinking::arrows(&st.position, &st.thought))
+                .unwrap_or_default()
+        })
+    });
 
     let on_down = move |ev: PointerEvent| {
         if !ev.is_primary() || ev.button() != 0 {
@@ -300,7 +353,7 @@ pub fn Board() -> impl IntoView {
                         view! {
                             <image
                                 class="piece"
-                                class:own=move || piece.color == human.get()
+                                class:own=move || Some(piece.color) == human.get()
                                 class:lifted=dragging
                                 href=pieces::href(piece)
                                 x=move || square_origin(sq, flipped.get()).0
@@ -328,6 +381,37 @@ pub fn Board() -> impl IntoView {
                     }
                 />
             </g>
+            <g class="arrows" aria-hidden="true">
+                <For
+                    each=move || arrows.get()
+                    key=|a| *a
+                    children=move |arrow| {
+                        let class = match arrow.kind {
+                            ArrowKind::Best(chess_core::Color::White) => "arrow best white",
+                            ArrowKind::Best(chess_core::Color::Black) => "arrow best black",
+                            ArrowKind::Threat => "arrow threat",
+                        };
+                        let shaft = if arrow.kind == ArrowKind::Threat {
+                            THREAT_SHAFT
+                        } else {
+                            BEST_SHAFT
+                        };
+                        let geometry = move || arrow_geometry(arrow, flipped.get());
+                        view! {
+                            <g class=class>
+                                <line
+                                    x1=move || geometry().0.0
+                                    y1=move || geometry().0.1
+                                    x2=move || geometry().0.2
+                                    y2=move || geometry().0.3
+                                    stroke-width=shaft
+                                />
+                                <polygon points=move || geometry().1 />
+                            </g>
+                        }
+                    }
+                />
+            </g>
             {move || drag.get().filter(|d| d.active).map(|d| view! {
                 <image
                     class="piece dragged"
@@ -348,7 +432,7 @@ pub fn PromotionPicker() -> impl IntoView {
     let ctx = AppCtx::get();
     let state = ctx.state;
     move || {
-        let (pending, color) = state.with(|s| (s.promotion(), s.human()));
+        let (pending, color) = state.with(|s| (s.promotion(), s.game().position().side_to_move()));
         pending?;
         let choices = [
             (PieceKind::Queen, "Queen"),
@@ -422,5 +506,25 @@ mod tests {
         assert_eq!(square_origin(Square::A1, true), (700.0, 0.0));
         assert_eq!(square_at(-1.0, 10.0, false), None);
         assert_eq!(square_at(10.0, 800.0, false), None);
+    }
+
+    #[test]
+    fn arrow_points_from_center_to_target_and_follows_flip() {
+        let arrow = Arrow {
+            from: "e2".parse().unwrap(),
+            to: "e4".parse().unwrap(),
+            kind: ArrowKind::Threat,
+        };
+        let ((x1, y1, x2, y2), head) = arrow_geometry(arrow, false);
+        // e2's center is (450, 650); e4's is (450, 450).
+        assert_eq!(x1, 450.0);
+        assert!(y1 < 650.0 && y1 > 600.0);
+        assert_eq!(x2, 450.0);
+        assert!(y2 > 450.0 + TIP_INSET + HEAD_LEN - 3.0);
+        assert!(head.starts_with(&format!("450.0,{:.1}", 450.0 + TIP_INSET)));
+        let ((fx1, fy1, ..), _) = arrow_geometry(arrow, true);
+        // Flipped: e2 is at (350, 150) and the arrow points down.
+        assert_eq!(fx1, 350.0);
+        assert!(fy1 > 150.0);
     }
 }

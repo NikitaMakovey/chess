@@ -1,17 +1,36 @@
-//! The UI-independent game model: everything the Play screen shows and the
-//! rules for what the human may do, with no Leptos or browser types, so it
-//! is unit-tested natively.
+//! The UI-independent game model: everything the board, move list and
+//! thinking panel show and the rules for what the human may do, with no
+//! Leptos or browser types, so it is unit-tested natively.
 //!
 //! The Leptos components keep one [`GameState`] in a signal and call its
-//! methods from event handlers; the engine worker is driven from outside
+//! methods from event handlers; the engine workers are driven from outside
 //! (see [`crate::engine_client`]) using [`GameState::think_request`] and
 //! [`GameState::apply_ai_move`].
+//!
+//! A game has two [`Player`]s: one human and one engine (Play mode) or two
+//! engines (Watch mode).
+//!
+//! # Per-ply thinking and what "viewing ply N" means
+//!
+//! Plies are counted from the start position: "ply N" is **the position
+//! after N plies** (ply 0 is the start, ply `ply_count()` the live end).
+//! Move `N + 1` is played *from* ply N. The thinking stored for ply N
+//! ([`GameState::thought_at`]) is the [`Thought`] that chose (or, for
+//! [`ThoughtSource::Analysis`], evaluated) move `N + 1`, so when the user
+//! views ply N the board shows that position and the arrows show that
+//! thought's line. At the live end of a game in progress there is no
+//! stored thought yet; the UI shows the engine's streaming thought instead.
+//!
+//! The eval graph and the mistake marks use [`GameState::eval_thought_at`]
+//! instead: the post-game analysis where there is one, so that a review
+//! judges every move with the same engine and depth (see
+//! [`crate::review`]).
 
 use core::time::Duration;
 
 use chess_core::{
-    Bitboard, Color, Game, GameResult, Move, Outcome, OutcomeReason, PieceKind, Position, Square,
-    san,
+    Bitboard, Color, Game, GameError, GameResult, Move, Outcome, OutcomeReason, PieceKind,
+    Position, Square, san,
 };
 use engine::{EngineSpec, Limits, Thought};
 use worker::ThinkRequest;
@@ -60,15 +79,81 @@ impl Opponent {
     }
 }
 
+/// Who plays one side of a game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Player {
+    /// The person at the board.
+    Human,
+    /// An engine.
+    Engine(Opponent),
+}
+
+impl Player {
+    /// The PGN player name: `"Human"` or the engine's
+    /// [label](Opponent::label).
+    pub fn label(&self) -> String {
+        match self {
+            Player::Human => "Human".to_owned(),
+            Player::Engine(o) => o.label(),
+        }
+    }
+}
+
+/// The engine and level of the post-game analysis pass.
+pub const ANALYSIS_ENGINE: Opponent = Opponent {
+    engine: EngineSpec::AlphaBeta,
+    level: 5,
+};
+
+/// True if `thought` carries a search score: the random mover reports
+/// depth 0 and no mate, which is no evaluation at all.
+pub fn has_score(thought: &Thought) -> bool {
+    thought.depth > 0 || thought.mate_in.is_some()
+}
+
+/// Which positions the analysis pass has to think about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisScope {
+    /// The post-game review of a Play game: every position a move was
+    /// played from, so that both sides are judged by the same engine.
+    AllPositions,
+    /// Watch mode: only positions whose engine gave no score (the random
+    /// mover), so that the graph and the marks have no holes.
+    Unscored,
+}
+
+/// Plies after which a Watch-mode game is adjudicated a draw (the arena's
+/// default `--max-plies`).
+pub const WATCH_MAX_PLIES: usize = 400;
+
 /// Whose turn it is, or how the game ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// The human is to move.
     HumanToMove,
-    /// The AI is to move (a search is, or should be, running).
+    /// An engine is to move (a search is, or should be, running).
     AiToMove,
     /// The game is over.
     Over(Outcome),
+    /// The game reached the ply limit ([`WATCH_MAX_PLIES`]) and was
+    /// adjudicated a draw.
+    Adjudicated,
+}
+
+impl Status {
+    /// True once the game has ended (by the rules or by adjudication).
+    pub fn is_over(self) -> bool {
+        matches!(self, Status::Over(_) | Status::Adjudicated)
+    }
+}
+
+/// Where the thinking stored for a ply comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThoughtSource {
+    /// The engine that played the move from that position.
+    Played,
+    /// The post-game analysis pass (for positions where the human moved).
+    Analysis,
 }
 
 /// A pawn move to the last rank waiting for the human to pick a piece.
@@ -102,16 +187,25 @@ pub enum Action {
     Promotion,
 }
 
-/// The state of one game against the AI.
+/// The state of one game: human against engine, or engine against engine.
 #[derive(Clone, Debug)]
 pub struct GameState {
     game: Game,
-    human: Color,
-    opponent: Opponent,
+    /// White's and Black's player (indexed by [`Color::index`]).
+    players: [Player; 2],
     seed: u64,
-    /// The AI's final thought for each ply it played, `None` for the
-    /// human's plies; always `game.ply_count()` long.
+    /// Plies after which the game is adjudicated a draw (Watch mode).
+    max_plies: Option<usize>,
+    /// The engines' final thought for each ply they played, `None` for the
+    /// human's plies; always `game.ply_count()` long. Entry `i` chose the
+    /// move played from ply `i`.
     thoughts: Vec<Option<Thought>>,
+    /// The moves in SAN, one per ply (kept in step with `game`, so the
+    /// move list does not replay the game on every change).
+    sans: Vec<String>,
+    /// The analysis pass's thoughts, indexed by ply (the position after
+    /// that many plies).
+    analysis: Vec<Option<Thought>>,
     selected: Option<Square>,
     promotion: Option<PendingPromotion>,
     /// `Some(ply)` while the user looks at an earlier position (the
@@ -121,15 +215,31 @@ pub struct GameState {
 }
 
 impl GameState {
-    /// A new game from the starting position. `seed` seeds engines that use
-    /// randomness and stays fixed for the game.
+    /// A new Play-mode game from the starting position: the human plays
+    /// `human`, the engine `opponent` the other side. `seed` seeds engines
+    /// that use randomness and stays fixed for the game.
     pub fn new(human: Color, opponent: Opponent, seed: u64) -> GameState {
+        let mut players = [Player::Engine(opponent); 2];
+        players[human.index()] = Player::Human;
+        GameState::with_players(players, None, seed)
+    }
+
+    /// A new Watch-mode game: engine `white` against engine `black`,
+    /// adjudicated a draw after [`WATCH_MAX_PLIES`].
+    pub fn watch(white: Opponent, black: Opponent, seed: u64) -> GameState {
+        let players = [Player::Engine(white), Player::Engine(black)];
+        GameState::with_players(players, Some(WATCH_MAX_PLIES), seed)
+    }
+
+    fn with_players(players: [Player; 2], max_plies: Option<usize>, seed: u64) -> GameState {
         GameState {
             game: Game::new(),
-            human,
-            opponent,
+            players,
             seed,
+            max_plies,
             thoughts: Vec::new(),
+            sans: Vec::new(),
+            analysis: Vec::new(),
             selected: None,
             promotion: None,
             view_ply: None,
@@ -142,23 +252,72 @@ impl GameState {
         &self.game
     }
 
-    /// The human's color.
-    pub fn human(&self) -> Color {
-        self.human
+    /// The human's color (`None` in an engine-vs-engine game).
+    pub fn human(&self) -> Option<Color> {
+        Color::ALL
+            .into_iter()
+            .find(|&c| self.player(c) == Player::Human)
     }
 
-    /// The AI opponent.
-    pub fn opponent(&self) -> Opponent {
-        self.opponent
+    /// Who plays `color`.
+    pub fn player(&self, color: Color) -> Player {
+        self.players[color.index()]
     }
 
-    /// The AI's final thought for each ply (`None` for the human's moves).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the thinking panel (milestone 5)")
-    )]
+    /// The engine playing `color`, if an engine plays it.
+    pub fn engine(&self, color: Color) -> Option<Opponent> {
+        match self.player(color) {
+            Player::Engine(o) => Some(o),
+            Player::Human => None,
+        }
+    }
+
+    /// True for an engine-vs-engine (Watch mode) game.
+    pub fn is_watch(&self) -> bool {
+        self.human().is_none()
+    }
+
+    /// The engines' final thought for each ply (`None` for the human's
+    /// moves).
+    #[cfg(test)]
     pub fn thoughts(&self) -> &[Option<Thought>] {
         &self.thoughts
+    }
+
+    /// The thinking for the move from ply `ply` (see the
+    /// [module docs](self)), as the thinking panel and the arrows show it:
+    /// the engine's thought if an engine played that move (unless it has
+    /// no score and there is analysis), else the analysis of that
+    /// position, if any.
+    pub fn thought_at(&self, ply: usize) -> Option<(&Thought, ThoughtSource)> {
+        let played = self.thoughts.get(ply).and_then(Option::as_ref);
+        let analysis = self.analysis_at(ply);
+        match (played, analysis) {
+            (Some(t), Some(_)) if has_score(t) => Some((t, ThoughtSource::Played)),
+            (_, Some(a)) => Some((a, ThoughtSource::Analysis)),
+            (Some(t), None) => Some((t, ThoughtSource::Played)),
+            (None, None) => None,
+        }
+    }
+
+    /// The analysis pass's thought for ply `ply`, if any.
+    pub fn analysis_at(&self, ply: usize) -> Option<&Thought> {
+        self.analysis.get(ply).and_then(Option::as_ref)
+    }
+
+    /// The thought the eval graph and the mistake marks use for ply `ply`:
+    /// the analysis if there is one (a review analyses every position with
+    /// one engine and depth), else the engine's own thought.
+    pub fn eval_thought_at(&self, ply: usize) -> Option<&Thought> {
+        self.analysis_at(ply)
+            .or_else(|| self.thoughts.get(ply).and_then(Option::as_ref))
+    }
+
+    /// The color that played ply `i` (0-based), i.e. the side to move at
+    /// ply `i`.
+    pub fn mover(&self, i: usize) -> Color {
+        let first = self.game.start_position().side_to_move();
+        if i.is_multiple_of(2) { first } else { !first }
     }
 
     /// The selected square, if any.
@@ -186,7 +345,15 @@ impl GameState {
     pub fn status(&self) -> Status {
         match self.game.outcome() {
             Some(outcome) => Status::Over(outcome),
-            None if self.game.position().side_to_move() == self.human => Status::HumanToMove,
+            None if self
+                .max_plies
+                .is_some_and(|max| self.game.ply_count() >= max) =>
+            {
+                Status::Adjudicated
+            }
+            None if self.player(self.game.position().side_to_move()) == Player::Human => {
+                Status::HumanToMove
+            }
             None => Status::AiToMove,
         }
     }
@@ -250,17 +417,16 @@ impl GameState {
     }
 
     /// The moves in SAN, one per ply.
-    pub fn san_moves(&self) -> Vec<String> {
-        let mut pos = *self.game.start_position();
-        self.game
-            .moves()
-            .iter()
-            .map(|gm| {
-                let text = san::to_san(&pos, gm.mv);
-                pos.make_move(gm.mv);
-                text
-            })
-            .collect()
+    pub fn san_moves(&self) -> &[String] {
+        &self.sans
+    }
+
+    /// Plays `mv` in the game, keeping the SAN list in step.
+    fn push(&mut self, mv: Move) -> Result<(), GameError> {
+        let before = *self.game.position();
+        self.game.push(mv)?;
+        self.sans.push(san::to_san(&before, mv));
+        Ok(())
     }
 
     // ----- human moves ---------------------------------------------------
@@ -276,7 +442,9 @@ impl GameState {
     pub fn targets(&self, from: Square) -> Bitboard {
         let pos = self.game.position();
         match pos.piece_at(from) {
-            Some(p) if self.can_move() && p.color == self.human => pos.legal_targets(from),
+            Some(p) if self.can_move() && self.player(p.color) == Player::Human => {
+                pos.legal_targets(from)
+            }
             _ => Bitboard::EMPTY,
         }
     }
@@ -387,7 +555,7 @@ impl GameState {
 
     fn play_human(&mut self, m: Move) -> Action {
         self.selected = None;
-        match self.game.push(m) {
+        match self.push(m) {
             Ok(()) => {
                 self.thoughts.push(None);
                 Action::Moved
@@ -401,20 +569,30 @@ impl GameState {
 
     // ----- the AI --------------------------------------------------------
 
-    /// The worker request for the AI's move in the live position.
-    pub fn think_request(&self, id: u32) -> ThinkRequest {
-        let keys = self.game.hash_history();
-        ThinkRequest {
-            id,
-            fen: self.game.position().to_fen(),
-            history: keys[..keys.len().saturating_sub(1)].to_vec(),
-            engine: self.opponent.engine,
-            limits: Limits::for_level(self.opponent.level),
-            seed: self.seed,
-        }
+    /// The worker request for the engine's move in the live position
+    /// (`None` if a human is to move).
+    pub fn think_request(&self, id: u32) -> Option<ThinkRequest> {
+        let engine = self.engine(self.game.position().side_to_move())?;
+        self.think_request_at(self.game.ply_count(), id, engine)
     }
 
-    /// Plays the AI's chosen move and keeps its thought for this ply.
+    /// A worker request for `engine` to think about ply `ply` (the
+    /// position after that many plies), with the game's earlier positions
+    /// as repetition history. `None` if `ply` is past the end.
+    pub fn think_request_at(&self, ply: usize, id: u32, engine: Opponent) -> Option<ThinkRequest> {
+        let pos = self.game.position_at(ply)?;
+        let keys = self.game.hash_history();
+        Some(ThinkRequest {
+            id,
+            fen: pos.to_fen(),
+            history: keys.get(..ply)?.to_vec(),
+            engine: engine.engine,
+            limits: Limits::for_level(engine.level),
+            seed: self.seed,
+        })
+    }
+
+    /// Plays the engine's chosen move and keeps its thought for this ply.
     /// Fails (changing nothing) if it is not the AI's turn or the move is
     /// not legal.
     pub fn apply_ai_move(&mut self, thought: Thought) -> Result<(), String> {
@@ -424,8 +602,7 @@ impl GameState {
         if thought.best_move.is_null() {
             return Err("the engine returned no move".to_owned());
         }
-        self.game
-            .push(thought.best_move)
+        self.push(thought.best_move)
             .map_err(|e| format!("the engine played an invalid move: {e}"))?;
         self.thoughts.push(Some(thought));
         // A move arriving while the user browses history keeps their view;
@@ -434,16 +611,44 @@ impl GameState {
         Ok(())
     }
 
-    /// The color that played ply `i` (0-based).
-    fn mover(&self, i: usize) -> Color {
-        let first = self.game.start_position().side_to_move();
-        if i.is_multiple_of(2) { first } else { !first }
+    // ----- post-game analysis --------------------------------------------
+
+    /// The plies (positions) the analysis pass still has to think about,
+    /// in game order: the positions a move was played from that `scope`
+    /// covers and that have no analysis yet. The final position is not
+    /// analysed: a review starts when the game is over, and its value
+    /// follows from the outcome (see [`crate::review::eval_series`]).
+    pub fn analysis_targets(&self, scope: AnalysisScope) -> Vec<usize> {
+        (0..self.game.ply_count())
+            .filter(|&ply| self.analysis_at(ply).is_none())
+            .filter(|&ply| match scope {
+                AnalysisScope::AllPositions => true,
+                AnalysisScope::Unscored => self
+                    .thoughts
+                    .get(ply)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|t| !has_score(t)),
+            })
+            .collect()
+    }
+
+    /// Stores the analysis pass's thought for ply `ply` (ignored past the
+    /// end of the game).
+    pub fn set_analysis(&mut self, ply: usize, thought: Thought) {
+        if ply > self.game.ply_count() {
+            return;
+        }
+        if self.analysis.len() <= ply {
+            self.analysis.resize(ply + 1, None);
+        }
+        self.analysis[ply] = Some(thought);
     }
 
     /// True if [`undo`](Self::undo) would take something back: the human
     /// has played at least one move.
     pub fn can_undo(&self) -> bool {
-        (0..self.game.ply_count()).any(|i| self.mover(i) == self.human)
+        let human = self.human();
+        (0..self.game.ply_count()).any(|i| Some(self.mover(i)) == human)
     }
 
     /// Takes back the AI's reply (if any) and the human's last move, so it
@@ -453,14 +658,18 @@ impl GameState {
         if !self.can_undo() {
             return false;
         }
+        let human = self.human();
         while let Some(last) = self.game.ply_count().checked_sub(1) {
-            let human_move = self.mover(last) == self.human;
+            let human_move = Some(self.mover(last)) == human;
             self.game.pop();
             self.thoughts.truncate(self.game.ply_count());
+            self.sans.truncate(self.game.ply_count());
             if human_move {
                 break;
             }
         }
+        // The game is no longer over, so its review is gone too.
+        self.analysis.clear();
         self.selected = None;
         self.promotion = None;
         self.view_ply = None;
@@ -470,28 +679,39 @@ impl GameState {
 
     // ----- export --------------------------------------------------------
 
-    /// The game as PGN. `date` is the PGN date (`"YYYY.MM.DD"`). AI moves
-    /// carry their thought as a comment (`{+0.35/8 0.21s; summary}`, the
-    /// arena's format).
+    /// The game as PGN. `date` is the PGN date (`"YYYY.MM.DD"`). Moves an
+    /// engine played carry its thought as a comment (`{+0.35/8 0.21s;
+    /// summary}`, the arena's format); post-game analysis is not exported.
+    /// An adjudicated game is a draw with `Termination "adjudication"`, as
+    /// in the arena.
     pub fn pgn(&self, date: &str) -> String {
         let mut game = self.game.clone();
-        let ai = self.opponent.label();
-        let (white, black) = match self.human {
-            Color::White => ("Human".to_owned(), ai),
-            Color::Black => (ai, "Human".to_owned()),
+        let adjudicated = self.status() == Status::Adjudicated;
+        let result = if adjudicated {
+            GameResult::Draw.as_pgn()
+        } else {
+            game.result_token()
+        };
+        let event = if self.is_watch() {
+            "Engine game"
+        } else {
+            "Casual game"
         };
         let tags = [
-            ("Event", "Casual game".to_owned()),
+            ("Event", event.to_owned()),
             ("Site", "Explainable Chess".to_owned()),
             ("Date", date.to_owned()),
             ("Round", "-".to_owned()),
-            ("White", white),
-            ("Black", black),
-            ("Result", game.result_token().to_owned()),
+            ("White", self.player(Color::White).label()),
+            ("Black", self.player(Color::Black).label()),
+            ("Result", result.to_owned()),
         ];
         for (name, value) in tags {
             // Tag names above are valid, so this cannot fail.
             let _ = game.set_tag(name, &value);
+        }
+        if adjudicated {
+            let _ = game.set_tag("Termination", "adjudication");
         }
         for (ply, thought) in self.thoughts.iter().enumerate() {
             if let Some(t) = thought {
@@ -505,12 +725,14 @@ impl GameState {
 }
 
 /// A headline and an explanation for the game-over banner, from the
-/// human's point of view.
-pub fn outcome_text(outcome: Outcome, human: Color) -> (String, String) {
-    let headline = match outcome.result {
-        GameResult::Draw => "Draw".to_owned(),
-        r if r == GameResult::win_for(human) => "You win".to_owned(),
-        _ => "You lose".to_owned(),
+/// human's point of view (or neutral when two engines play).
+pub fn outcome_text(outcome: Outcome, human: Option<Color>) -> (String, String) {
+    let headline = match (outcome.result, human) {
+        (GameResult::Draw, _) => "Draw".to_owned(),
+        (r, Some(h)) if r == GameResult::win_for(h) => "You win".to_owned(),
+        (_, Some(_)) => "You lose".to_owned(),
+        (GameResult::WhiteWins, None) => "White wins".to_owned(),
+        (GameResult::BlackWins, None) => "Black wins".to_owned(),
     };
     let reason = match outcome.reason {
         OutcomeReason::Checkmate => {
@@ -672,6 +894,8 @@ mod tests {
         assert_eq!(s.try_move(sq("a7"), sq("a8")), Action::Promotion);
         assert_eq!(s.choose_promotion(PieceKind::Knight), Action::Moved);
         assert_eq!(s.san_moves(), ["a8=N"]);
+        s.undo();
+        assert!(s.san_moves().is_empty(), "undo keeps the SAN list in step");
         assert_eq!(s.choose_promotion(PieceKind::Queen), Action::None);
     }
 
@@ -680,7 +904,7 @@ mod tests {
         let mut s = GameState::new(Color::Black, ab(4), 99);
         assert!(s.needs_ai_move());
         assert!(!s.can_undo());
-        let req = s.think_request(7);
+        let req = s.think_request(7).unwrap();
         assert_eq!(req.id, 7);
         assert_eq!(req.fen, chess_core::STARTPOS_FEN);
         assert!(req.history.is_empty());
@@ -695,7 +919,7 @@ mod tests {
         // History for the next request: keys before the current position.
         s.press(sq("e7"));
         s.press(sq("e5"));
-        let req = s.think_request(8);
+        let req = s.think_request(8).unwrap();
         assert_eq!(req.history, s.game().hash_history()[..2]);
     }
 
@@ -808,5 +1032,100 @@ mod tests {
         assert!(pgn.contains("[Result \"*\"]"), "{pgn}");
         assert!(pgn.contains("1. e4 e5 {+0.35/8 0.21s; Equal} *"), "{pgn}");
         assert!(chess_core::parse_pgn(&pgn).is_ok());
+    }
+
+    #[test]
+    fn watch_game_has_two_engines_and_a_ply_cap() {
+        let mut s = GameState::watch(ab(2), ab(3), 5);
+        assert!(s.is_watch());
+        assert_eq!(s.human(), None);
+        assert_eq!(s.engine(Color::White), Some(ab(2)));
+        assert_eq!(s.engine(Color::Black), Some(ab(3)));
+        assert_eq!(s.status(), Status::AiToMove);
+        assert!(!s.can_undo());
+        assert_eq!(s.press(sq("e2")), Action::None, "nobody to move by hand");
+        let req = s.think_request(1).unwrap();
+        assert_eq!(req.limits, Limits::for_level(2));
+        let t = thought(&s, "e2e4", "");
+        s.apply_ai_move(t).unwrap();
+        // Black's engine now.
+        assert_eq!(s.think_request(2).unwrap().limits, Limits::for_level(3));
+        // Reaching the cap (lowered here) adjudicates a draw.
+        s.max_plies = Some(1);
+        assert_eq!(s.status(), Status::Adjudicated);
+        assert!(s.status().is_over());
+        assert!(!s.needs_ai_move());
+        let pgn = s.pgn("2026.12.07");
+        assert!(pgn.contains("[White \"alphabeta (level 2)\"]"), "{pgn}");
+        assert!(pgn.contains("[Black \"alphabeta (level 3)\"]"), "{pgn}");
+        assert!(pgn.contains("[Result \"1/2-1/2\"]"), "{pgn}");
+        assert!(pgn.contains("[Termination \"adjudication\"]"), "{pgn}");
+        assert!(pgn.contains("1. e4 {+0.35/8 0.21s} 1/2-1/2"), "{pgn}");
+        assert_eq!(WATCH_MAX_PLIES, 400);
+        let (headline, _) = outcome_text(
+            Outcome {
+                result: GameResult::BlackWins,
+                reason: OutcomeReason::Checkmate,
+            },
+            None,
+        );
+        assert_eq!(headline, "Black wins");
+    }
+
+    #[test]
+    fn thought_at_is_the_thinking_for_the_move_from_that_ply() {
+        let mut s = GameState::new(Color::White, ab(2), 1);
+        s.try_move(sq("e2"), sq("e4"));
+        let t = thought(&s, "e7e5", "reply");
+        s.apply_ai_move(t.clone()).unwrap();
+        s.try_move(sq("g1"), sq("f3"));
+        // Ply 1 (after 1. e4) holds the thought that chose 1... e5.
+        assert_eq!(s.thought_at(1), Some((&t, ThoughtSource::Played)));
+        assert_eq!(s.thought_at(0), None, "the human's move has no thought");
+        assert_eq!(s.thought_at(3), None);
+        assert_eq!(s.analysis_targets(AnalysisScope::Unscored), vec![0, 2]);
+        assert_eq!(
+            s.analysis_targets(AnalysisScope::AllPositions),
+            vec![0, 1, 2]
+        );
+        let a = thought(&s, "b8c6", "analysis");
+        s.set_analysis(2, a.clone());
+        s.set_analysis(99, a.clone());
+        assert_eq!(s.thought_at(2), Some((&a, ThoughtSource::Analysis)));
+        assert_eq!(s.analysis_targets(AnalysisScope::Unscored), vec![0]);
+        // An engine's own thought wins over analysis of the same ply.
+        s.set_analysis(1, a.clone());
+        assert_eq!(
+            s.thought_at(1).map(|(_, src)| src),
+            Some(ThoughtSource::Played)
+        );
+        // ... but the eval graph and the marks use the analysis.
+        assert_eq!(s.eval_thought_at(1), Some(&a));
+        assert_eq!(s.eval_thought_at(0), None);
+        // Analysis is not exported to PGN.
+        assert!(!s.pgn("2026.12.07").contains("analysis"));
+        // Undo drops the review.
+        s.undo();
+        assert_eq!(s.thought_at(2), None);
+        assert_eq!(s.mover(0), Color::White);
+        assert_eq!(s.mover(1), Color::Black);
+    }
+
+    #[test]
+    fn think_request_at_any_ply() {
+        let mut s = GameState::new(Color::White, ab(2), 9);
+        s.try_move(sq("e2"), sq("e4"));
+        let req = s.think_request_at(0, 3, ANALYSIS_ENGINE).unwrap();
+        assert_eq!(req.fen, chess_core::STARTPOS_FEN);
+        assert!(req.history.is_empty());
+        assert_eq!(req.limits, Limits::for_level(5));
+        let req = s.think_request_at(1, 4, ANALYSIS_ENGINE).unwrap();
+        assert_eq!(req.history, s.game().hash_history()[..1]);
+        assert!(s.think_request_at(2, 5, ANALYSIS_ENGINE).is_none());
+        // Human to move: no engine request for the live position.
+        let mut h = GameState::new(Color::White, ab(2), 9);
+        assert!(h.think_request(1).is_none());
+        h.try_move(sq("d2"), sq("d4"));
+        assert!(h.think_request(1).is_some());
     }
 }

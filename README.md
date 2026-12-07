@@ -5,10 +5,10 @@ an AI or watch two AIs play each other while the UI shows *how each one thinks*:
 broken down by term, the candidate moves it rejected and why, the line it expects, and how
 it reads its opponent. The point is explainability, not playing strength.
 
-> **Status:** milestones 1–4 of 6 are done: the `chess-core` rules library, the `engine` crate,
-> the `arena` match runner, and the web app's Play mode (board, play against the AI through a
-> Web Worker, move list, PGN export). Watch mode, the thinking panel, the eval graph and deployment
-> come in later milestones.
+> **Status:** milestones 1–5 of 6 are done: the `chess-core` rules library, the `engine` crate,
+> the `arena` match runner, and the web app (Play mode against the AI, Watch mode with the
+> thinking panel, board arrows, eval graph and post-game review), all running in the browser
+> through Web Workers. Deployment comes in the last milestone.
 
 ## Workspace
 
@@ -124,7 +124,51 @@ clicking a piece and then a target square. The board shows legal-move dots, the 
 selected piece and check, and offers a promotion picker. Undo takes back the AI's reply and your
 move. Click a move in the list (or use ←/→) to view an earlier position. Export PGN downloads the
 game with the AI's thought for each of its moves as a comment, in the same style as the arena:
-`{+0.35/8 0.21s; summary}`.
+`{+0.35/8 0.21s; summary}`. During a game the engine's thinking is hidden (no hints).
+
+**Watch mode:** pick White's and Black's engine (`alphabeta` or `random`) and level; the engines
+play each other. Play/Pause, Step (while paused: the side to move thinks and plays one move) and
+the speed (slow 2 s, normal 0.8 s or fast: the minimum time between two moves) are in the top
+bar. Pause takes effect after the move being searched: the running search is not interrupted
+and its move is still played. Each side has its own worker, so each engine keeps its
+transposition table and its memory of the opponent for the whole game. A game ends by the rules
+or is adjudicated a draw after 400 plies (as in the arena).
+
+**Thinking panel, arrows and eval graph** (Watch mode, and Play mode after Review):
+
+* *Viewing ply N* means the board shows the position after N plies (use ←/→, click the graph,
+  or pick a move in the list). The panel then shows the thinking **for the next move from that
+  position**, i.e. the thought that chose move N + 1; its heading names it ("Black ·
+  alphabeta (level 3): thought before 20... b5") and that move is highlighted in the move list.
+  So clicking a move in the list shows the position it was played from, the thinking that chose
+  it and its arrows (in Play mode during a game, clicking a move shows the position after it).
+  At the live end of a game in progress the panel streams the searching engine's thought, one
+  update per completed depth ("… is thinking about move 12", marked LIVE); once the search is
+  done and the move waits for the speed's delay it says "… chose 12. Nf3 (playing shortly)".
+* The panel shows the score from White's point of view (`+0.35`, `M3` / `-M3`) with who is
+  better and an eval bar (candidate scores are from White's view too; the engine's own words,
+  i.e. the summary, the reasons and "About the opponent", speak for the side to move); the evaluation breakdown as one diverging bar per term (White's
+  advantage to the right); the candidate moves (✔ chosen, ✗ rejected) with scores and reasons;
+  the expected line in SAN with move numbers; "About the opponent"; and depth, nodes, time and
+  speed.
+* Arrows: the side to move's best move (solid, amber for White, blue for Black) and the
+  opponent's expected reply from the line (dashed red, its threat). They follow Flip board.
+* The eval graph plots each ply's score from White's point of view (±10 pawns, mates on the
+  edge, on the usual winning-chances scale so small advantages stay visible). Plies without data
+  are gaps; big swings (≥ 1.5 pawns, or into or out of a mate) are marked; click anywhere to jump.
+  The random mover gives no score, so in Watch mode a separate worker analyses the positions it
+  played from (alphabeta level 5) as the game goes on.
+
+**Review:** when a Play game is over, Review opens the panel, arrows and graph and runs an
+analysis pass: a separate worker (alphabeta level 5) thinks about every position of the game,
+yours and the engine's, with a progress bar (and Retry if the worker fails). The graph and the
+marks use this analysis, so both sides are judged by the same engine and depth; the panel still
+shows what the engine thought when it played (with the review's score next to it) and the
+analysis for your moves. Every move of both sides is marked from the mover's point of view by
+the eval it lost (eval before minus eval after, mates counted as ±10): `?!` inaccuracy ≥ 0.5,
+`?` mistake ≥ 1.0, `??` blunder ≥ 3.0 pawns, in the move list and on the graph, with a count per
+side. Watch games are marked as they are played, from the engines' own evals. PGN comments are
+only written for moves the engines actually played.
 
 ### How it fits together
 
@@ -133,7 +177,7 @@ game with the AI's thought for each of its moves as a comment, in the same style
 | `chess-core` | Rules: move legality and highlights, SAN for the move list, game outcome, PGN export |
 | `engine` | `AlphaBeta` / `RandomEngine`, `Limits::for_level`, `Thought` (serde) |
 | `worker` | The worker's entry point and its `Session` (engine state between requests); the `ToWorker` / `FromWorker` messages; `EngineWorker`, the UI's handle to a worker |
-| `web` | The Leptos components (board, top bar, status, move list, controls), the game model and the engine client |
+| `web` | The Leptos components (board with arrows, top bar, status, thinking panel, eval graph, move list, controls) and pure, natively tested modules: the game model with per-ply thoughts (`model`), evals, swings and mistake marks (`review`), panel content (`thinking`) and Watch mode's play/pause/step state machine (`watch`); the engine client |
 
 Message flow between the UI and the worker (serde types, postcard-encoded, sent with
 `postMessage`):
@@ -151,6 +195,11 @@ Message flow between the UI and the worker (serde types, postcard-encoded, sent 
  keep the thought for the PGN comment
 ```
 
+* The UI keeps up to three workers, each spawned on first use: White's engine, Black's engine
+  (in Play mode only the AI's side is used) and the analysis (review, or the random mover's
+  positions in Watch mode).
+* Streamed updates go to their own signal, so they re-render only the thinking panel and the
+  arrows, not the board or the move list.
 * Every request carries an `id`; the UI ignores replies to a request it no longer waits for.
 * A search runs synchronously inside the worker, so undo or a new game during a search cancels
   it by terminating the worker (`Worker.terminate()`); a fresh one is started for the next request.
