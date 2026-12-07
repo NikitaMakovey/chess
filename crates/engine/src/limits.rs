@@ -12,13 +12,15 @@ use serde::{Deserialize, Serialize};
 /// [`AlphaBeta`](crate::AlphaBeta)) so a search always terminates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
-    /// Maximum iterative-deepening depth in plies. `Some(0)` is treated as 1:
+    /// Maximum iterative-deepening depth in plies ([`Mcts`](crate::Mcts):
+    /// an iteration budget of `2^(depth + 6)`). `Some(0)` is treated as 1:
     /// the engine always returns a legal move.
     pub max_depth: Option<u8>,
     /// Maximum wall-clock time in milliseconds.
     pub max_time_ms: Option<u64>,
     /// Maximum number of searched nodes (checked every 1024 nodes, so the
-    /// count may overshoot slightly).
+    /// count may overshoot slightly); for [`Mcts`](crate::Mcts) the exact
+    /// number of iterations.
     pub max_nodes: Option<u64>,
 }
 
@@ -69,7 +71,10 @@ impl Limits {
     /// | 10    | 10        | 2000 ms  |
     ///
     /// Level `n` searches to depth `n` or for `200 * n` ms, whichever comes
-    /// first.
+    /// first. [`Mcts`](crate::Mcts) maps the depth to an iteration budget
+    /// of `2^(n + 6)` (level 1: 128, level 5: 2048, level 10: 65 536
+    /// iterations; see [`mcts::iterations_for_depth`](crate::mcts::iterations_for_depth)),
+    /// so its levels scale the same way.
     pub const fn for_level(level: u8) -> Limits {
         let level = if level < 1 {
             1

@@ -1,7 +1,7 @@
 [package]
 name = "engine"
 version = "0.1.0"
-description = "Chess engines (alpha-beta, random) with an explainable evaluation."
+description = "Chess engines (alpha-beta, MCTS, random) with an explainable evaluation and personality presets."
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

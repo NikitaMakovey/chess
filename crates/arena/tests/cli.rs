@@ -56,8 +56,8 @@ fn bad_arguments_exit_2_with_clear_messages() {
     let cases: &[(&[&str], &str)] = &[
         (&["--white", "foo"], "unknown engine 'foo'"),
         (
-            &["--white", "alphabeta:aggressive"],
-            "unknown personality 'aggressive' (available: none yet)",
+            &["--white", "alphabeta:reckless"],
+            "unknown personality 'reckless' (available: balanced, aggressive, positional, materialist)",
         ),
         (&["--white", "random:x"], "takes no personality"),
         (&["--time", "abc"], "invalid duration 'abc'"),
@@ -180,4 +180,34 @@ fn max_plies_below_opening_length_adjudicates_immediately() {
         pgn.contains("Bc5 {Draw by adjudication after 6 plies} 1/2-1/2"),
         "{pgn}"
     );
+}
+
+#[test]
+fn mcts_and_personality_specs_play_and_are_named_in_the_pgn() {
+    let pgn = scratch("mcts.pgn");
+    let o = arena(&[
+        "--white",
+        "mcts:aggressive",
+        "--black",
+        "alphabeta:materialist",
+        "--games",
+        "2",
+        "--nodes",
+        "200",
+        "--max-plies",
+        "30",
+        "-q",
+        "--pgn",
+        pgn.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("Score of mcts:aggressive vs alphabeta:materialist"),
+        "{}",
+        stdout(&o)
+    );
+    let pgn = std::fs::read_to_string(pgn).unwrap();
+    assert!(pgn.contains("[White \"mcts:aggressive\"]"), "{pgn}");
+    assert!(pgn.contains("[Black \"mcts:aggressive\"]"), "{pgn}");
+    assert!(pgn.contains("MCTS prefers"), "{pgn}");
 }

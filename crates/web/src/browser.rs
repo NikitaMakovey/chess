@@ -1,5 +1,6 @@
 //! Small browser helpers (wasm only at run time): randomness, the clock,
-//! today's date and file download.
+//! today's date, file download, `localStorage`, the page URL and the
+//! clipboard.
 
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -38,4 +39,75 @@ pub fn download(filename: &str, mime: &str, text: &str) -> Result<(), JsValue> {
     anchor.set_download(filename);
     anchor.click();
     web_sys::Url::revoke_object_url(&url)
+}
+
+/// `localStorage`, if the browser allows it (it may not, e.g. with
+/// storage disabled).
+fn local_storage() -> Option<web_sys::Storage> {
+    leptos::prelude::window().local_storage().ok().flatten()
+}
+
+/// The value saved under `key`, if any.
+pub fn load(key: &str) -> Option<String> {
+    local_storage()?.get_item(key).ok().flatten()
+}
+
+/// Saves `value` under `key` (silently does nothing if storage is
+/// unavailable or full: saving is a convenience).
+pub fn save(key: &str, value: &str) {
+    if let Some(s) = local_storage() {
+        let _ = s.set_item(key, value);
+    }
+}
+
+/// Removes `key`.
+pub fn forget(key: &str) {
+    if let Some(s) = local_storage() {
+        let _ = s.remove_item(key);
+    }
+}
+
+/// The page's query string and fragment (`location.search`,
+/// `location.hash`, each with its `?`/`#`, or empty).
+pub fn url_parts() -> (String, String) {
+    let location = leptos::prelude::window().location();
+    (
+        location.search().unwrap_or_default(),
+        location.hash().unwrap_or_default(),
+    )
+}
+
+/// The page URL without query and fragment (origin and path), the base
+/// of share links; it keeps the site's sub-path (e.g. `/chess/`).
+pub fn page_base() -> String {
+    let location = leptos::prelude::window().location();
+    format!(
+        "{}{}",
+        location.origin().unwrap_or_default(),
+        location.pathname().unwrap_or_default()
+    )
+}
+
+/// Drops the query and fragment from the address bar without reloading
+/// or adding a history entry (after the app has read them).
+pub fn clear_url() {
+    let window = leptos::prelude::window();
+    let path = window.location().pathname().unwrap_or_default();
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(&path));
+    }
+}
+
+/// Copies `text` with the Clipboard API; `Err` if the API is missing
+/// (insecure context) or the browser refuses.
+pub async fn copy_text(text: &str) -> Result<(), JsValue> {
+    let navigator = leptos::prelude::window().navigator();
+    let clipboard = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))?;
+    if clipboard.is_undefined() || clipboard.is_null() {
+        return Err(JsValue::from_str("no Clipboard API"));
+    }
+    let promise = navigator.clipboard().write_text(text);
+    wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map(|_| ())
 }

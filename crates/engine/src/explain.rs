@@ -298,7 +298,7 @@ fn is_development(pos: &Position, mv: Move) -> Option<PieceKind> {
 }
 
 /// Facts about playing `mv` in `pos`, all checked on the board.
-fn move_facts(pos: &Position, mv: Move) -> Vec<String> {
+pub(crate) fn move_facts(pos: &Position, mv: Move) -> Vec<String> {
     let us = pos.side_to_move();
     let after = pos.with_move(mv);
     let mut facts = Vec::new();
@@ -588,6 +588,19 @@ fn material_loss(line: &Line, path: &[Position], us: Color, after_reply: &str) -
 /// root breakdown term, e.g. `White is winning (+5.6); Black plans ...g5
 /// and ...f6; key term: Material (+5.0 for White)`.
 pub(crate) fn summary(root: &Position, score: i32, pv: &[Move], breakdown: &[EvalTerm]) -> String {
+    summary_with(root, score, pv, breakdown, None)
+}
+
+/// [`summary`] with an engine-specific segment after the score, e.g.
+/// `White is slightly better (+0.3); MCTS prefers Nf3 (41% of visits);
+/// White plans Nf3 and d4; key term: ...`.
+pub(crate) fn summary_with(
+    root: &Position,
+    score: i32,
+    pv: &[Move],
+    breakdown: &[EvalTerm],
+    note: Option<String>,
+) -> String {
     let us = root.side_to_move();
     let path = positions(root, pv);
     let our_moves: Vec<String> = pv
@@ -642,6 +655,7 @@ pub(crate) fn summary(root: &Position, score: i32, pv: &[Move], breakdown: &[Eva
         });
 
     std::iter::once(head)
+        .chain(note)
         .chain(plan)
         .chain(key)
         .collect::<Vec<_>>()

@@ -116,7 +116,7 @@ mod tests {
         let game = Game::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1").unwrap();
         let out = run(
             &mut session,
-            request(3, &game, EngineSpec::AlphaBeta, Limits::depth(3)),
+            request(3, &game, EngineSpec::ALPHABETA, Limits::depth(3)),
         );
         let (last, updates) = out.split_last().unwrap();
         assert_eq!(updates.len(), 3, "one update per depth");
@@ -130,6 +130,30 @@ mod tests {
             FromWorker::Done { id: 3, thought } => {
                 assert_eq!(thought.best_move.to_uci(), "d1d8");
                 assert_eq!(thought.mate_in, Some(1));
+            }
+            other => panic!("expected done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcts_with_a_personality_through_the_protocol() {
+        let mut session = Session::new();
+        let game = Game::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1").unwrap();
+        let spec: EngineSpec = "mcts:aggressive".parse().unwrap();
+        // The spec survives the wire encoding.
+        let msg = request(1, &game, spec, Limits::nodes(500));
+        let bytes = postcard::to_stdvec(&msg).unwrap();
+        let msg: ToWorker = postcard::from_bytes(&bytes).unwrap();
+        let out = run(&mut session, msg);
+        // The mate is proven within a few iterations, which ends the
+        // search before its first streamed update.
+        let last = out.last().unwrap();
+        match last {
+            FromWorker::Done { id: 1, thought } => {
+                assert_eq!(thought.best_move.to_uci(), "d1d8");
+                assert_eq!(thought.mate_in, Some(1));
+                assert!(thought.nodes < 500);
+                assert!(thought.summary.contains("MCTS prefers"));
             }
             other => panic!("expected done, got {other:?}"),
         }
@@ -164,7 +188,7 @@ mod tests {
         }
         let out = run(
             &mut session,
-            request(1, &game, EngineSpec::AlphaBeta, Limits::depth(2)),
+            request(1, &game, EngineSpec::ALPHABETA, Limits::depth(2)),
         );
         match out.last() {
             Some(FromWorker::Done { thought, .. }) => assert_eq!(thought.best_move, Move::NULL),
@@ -179,7 +203,7 @@ mod tests {
         let limits = Limits::depth(2);
         let out = run(
             &mut session,
-            request(1, &game, EngineSpec::AlphaBeta, limits),
+            request(1, &game, EngineSpec::ALPHABETA, limits),
         );
         let Some(FromWorker::Done { thought, .. }) = out.last() else {
             panic!("expected done");
@@ -190,7 +214,7 @@ mod tests {
         // Same engine: it remembers its last move, so it reads the reply.
         let out = run(
             &mut session,
-            request(2, &game, EngineSpec::AlphaBeta, limits),
+            request(2, &game, EngineSpec::ALPHABETA, limits),
         );
         let Some(FromWorker::Done { thought, .. }) = out.last() else {
             panic!("expected done");
@@ -201,7 +225,7 @@ mod tests {
         run(&mut session, ToWorker::NewGame);
         let out = run(
             &mut session,
-            request(3, &game, EngineSpec::AlphaBeta, limits),
+            request(3, &game, EngineSpec::ALPHABETA, limits),
         );
         let Some(FromWorker::Done { thought, .. }) = out.last() else {
             panic!("expected done");

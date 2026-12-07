@@ -96,6 +96,12 @@ fn thought_view(st: ShownThought) -> impl IntoView {
     let share = thinking::white_share(t, side);
     let pv = thinking::line_san(&st.position, &t.principal_variation);
     let candidates = thinking::candidate_rows(&st.position, t);
+    // MCTS rows show visit shares (proven mates keep their score).
+    let column_note = if candidates.iter().any(|c| c.score.ends_with('%')) {
+        "(% = share of the MCTS visits; scores from White's view)"
+    } else {
+        "(scores from White's view)"
+    };
     let live = st.source == Source::Live;
     let summary = t.summary.clone();
     let analysis_score = st.analysis_score.clone();
@@ -146,7 +152,7 @@ fn thought_view(st: ShownThought) -> impl IntoView {
 
             {breakdown}
 
-            <h3>"Candidates " <span class="muted small">"(scores from White's view)"</span></h3>
+            <h3>"Candidates " <span class="muted small">{column_note}</span></h3>
             {if candidates.is_empty() {
                 let note = if live {
                     "Listed when the search finishes."
@@ -169,7 +175,7 @@ fn thought_view(st: ShownThought) -> impl IntoView {
                                     <li class=class>
                                         <span class="cand-mark" aria-label=label>{mark}</span>
                                         <span class="cand-san">{c.san}</span>
-                                        <span class="cand-score">{c.score}</span>
+                                        <span class="cand-score" title=c.score_title>{c.score}</span>
                                         <span class="cand-reason">{c.reason}</span>
                                     </li>
                                 }

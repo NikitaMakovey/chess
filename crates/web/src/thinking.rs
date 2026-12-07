@@ -159,8 +159,12 @@ pub struct CandidateRow {
     pub chosen: bool,
     /// The move in SAN.
     pub san: String,
-    /// Its score from White's point of view ([`score_text`]).
+    /// Its score from White's point of view ([`score_text`]), or for an
+    /// MCTS candidate that is not a proven mate its share of the visits
+    /// (`44%`): MCTS ranks its moves by visits, not by score.
     pub score: String,
+    /// What [`score`](Self::score) shows (a tooltip).
+    pub score_title: &'static str,
     /// The engine's explanation.
     pub reason: String,
 }
@@ -173,13 +177,29 @@ pub fn candidate_rows(pos: &Position, thought: &Thought) -> Vec<CandidateRow> {
         .candidates
         .iter()
         .filter(|c| !c.mv.is_null() && pos.is_legal(c.mv))
-        .map(|c| CandidateRow {
-            chosen: c.mv == thought.best_move,
-            san: to_san(pos, c.mv),
-            score: raw_score_text(c.score_cp, side),
-            reason: c.reason.clone(),
+        .map(|c| {
+            let share = visit_share(&c.reason).filter(|_| mate_in(c.score_cp).is_none());
+            let (score, score_title) = match share {
+                Some(p) => (format!("{p}%"), "share of the MCTS visits"),
+                None => (raw_score_text(c.score_cp, side), "score (White's view)"),
+            };
+            CandidateRow {
+                chosen: c.mv == thought.best_move,
+                san: to_san(pos, c.mv),
+                score,
+                score_title,
+                reason: c.reason.clone(),
+            }
         })
         .collect()
+}
+
+/// The visit share of an MCTS candidate, read from its reason
+/// (`"Nf3: 412 visits (41%), win rate 56%; ..."`).
+fn visit_share(reason: &str) -> Option<u32> {
+    let (_, rest) = reason.split_once(" visits (")?;
+    let (share, _) = rest.split_once("%)")?;
+    share.parse().ok()
 }
 
 /// How an arrow is drawn.
@@ -477,6 +497,25 @@ mod tests {
     }
 
     #[test]
+    fn mcts_candidates_show_their_visit_share() {
+        let pos = Position::startpos();
+        let t = engine::Mcts::new().think(&pos, Limits::nodes(500), &mut |_| {});
+        let rows = candidate_rows(&pos, &t);
+        assert!(rows.len() > 1);
+        for (row, c) in rows.iter().zip(&t.candidates) {
+            assert!(row.score.ends_with('%'), "{row:?}");
+            assert_eq!(row.score_title, "share of the MCTS visits");
+            assert!(c.reason.contains(&format!("({})", row.score)), "{row:?}");
+        }
+        // A proven mate keeps its mate score.
+        let pos = Position::from_fen("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1").unwrap();
+        let t = engine::Mcts::new().think(&pos, Limits::nodes(500), &mut |_| {});
+        assert_eq!(candidate_rows(&pos, &t)[0].score, "M1");
+        assert_eq!(visit_share("e4: 3 visits (44%), win rate 5%"), Some(44));
+        assert_eq!(visit_share("wins a pawn"), None);
+    }
+
+    #[test]
     fn arrows_show_the_expected_reply_and_skip_illegal_moves() {
         let start = Position::startpos();
         let e4 = start.parse_uci("e2e4").unwrap();
@@ -507,7 +546,7 @@ mod tests {
         use crate::model::Opponent;
         use engine::EngineSpec;
         let ab = |level| Opponent {
-            engine: EngineSpec::AlphaBeta,
+            engine: EngineSpec::ALPHABETA,
             level,
         };
         let mut s = GameState::watch(ab(2), ab(3), 1);

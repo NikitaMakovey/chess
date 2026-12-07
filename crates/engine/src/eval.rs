@@ -32,7 +32,7 @@ use crate::thought::EvalTerm;
 /// Multiplier, in percent, for each evaluation term (100 = unchanged,
 /// 0 = ignore the term). Missing fields deserialize to 100. Any value is
 /// accepted; the weighted terms saturate at [`MAX_EVAL`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Weights {
     /// "Material".

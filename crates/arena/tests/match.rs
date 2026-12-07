@@ -8,7 +8,7 @@ use engine::{EngineSpec, Limits};
 
 fn config() -> MatchConfig {
     MatchConfig {
-        engine_a: EngineSpec::AlphaBeta,
+        engine_a: EngineSpec::ALPHABETA,
         engine_b: EngineSpec::Random,
         limits_a: Limits::depth(2),
         limits_b: Limits::depth(1),
@@ -58,7 +58,7 @@ fn alphabeta_beats_random_and_pgn_round_trips() {
         assert_eq!(parsed.tag("Date"), Some("2026.12.07"));
         assert_eq!(parsed.tag("Opening"), Some(r.opening.as_str()));
         assert_eq!(parsed.tag("Result"), Some(r.result.as_pgn()));
-        assert_eq!(parsed.tag("White"), Some(r.white.as_str()));
+        assert_eq!(parsed.tag("White"), Some(r.white.to_string().as_str()));
         assert_eq!(
             parsed.tag("WhiteLimits"),
             Some(if r.a_is_white { "depth=2" } else { "depth=1" })

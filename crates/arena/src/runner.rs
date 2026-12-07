@@ -360,7 +360,7 @@ mod tests {
 
     fn config() -> MatchConfig {
         MatchConfig {
-            engine_a: EngineSpec::AlphaBeta,
+            engine_a: EngineSpec::ALPHABETA,
             engine_b: EngineSpec::Random,
             limits_a: Limits::depth(1),
             limits_b: Limits::depth(1),

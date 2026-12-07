@@ -1,30 +1,43 @@
 //! Engine factory: [`EngineSpec`] names an engine configuration as a short
-//! string (`"random"`, `"alphabeta"`, `"alphabeta:<personality>"`) that the
-//! arena CLI and the web worker share.
+//! string (`"random"`, `"alphabeta[:<personality>]"`,
+//! `"mcts[:<personality>]"`) that the arena CLI and the web worker share.
 
 use core::fmt;
 use core::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlphaBeta, Engine, RandomEngine};
+use crate::personality::{self, Personality};
+use crate::{AlphaBeta, Engine, Mcts, RandomEngine};
 
 /// Which engine to build, parsed from / displayed as a string.
 ///
-/// | string                    | engine                                   |
-/// |---------------------------|------------------------------------------|
-/// | `random`                  | [`RandomEngine`]                         |
-/// | `alphabeta`               | [`AlphaBeta`] with default weights       |
-/// | `alphabeta:<personality>` | reserved: no personalities exist yet, so |
-/// |                           | every name is rejected                   |
+/// | string                    | engine                                     |
+/// |---------------------------|--------------------------------------------|
+/// | `random`                  | [`RandomEngine`]                           |
+/// | `alphabeta`               | [`AlphaBeta`] with the `balanced` weights  |
+/// | `alphabeta:<personality>` | [`AlphaBeta`] with a [personality] preset  |
+/// | `mcts`                    | [`Mcts`] with the `balanced` weights       |
+/// | `mcts:<personality>`      | [`Mcts`] with a [personality] preset       |
+///
+/// Personality names are those of [`personality::ALL`], and only those
+/// presets are supported: the string form stores just the name, so a spec
+/// built around another `&'static Personality` (its fields are public) does
+/// not round-trip through [`Display`](fmt::Display) / serde. The default
+/// personality (`balanced`) is accepted but omitted when displayed, so
+/// `"alphabeta:balanced"` displays as `"alphabeta"`. Serde uses the same
+/// string.
+///
+/// [personality]: crate::personality
 ///
 /// ```
-/// use engine::EngineSpec;
+/// use engine::{EngineSpec, personality};
 ///
-/// let spec: EngineSpec = "alphabeta".parse().unwrap();
-/// assert_eq!(spec, EngineSpec::AlphaBeta);
-/// assert_eq!(spec.to_string(), "alphabeta");
-/// assert!("alphabeta:aggressive".parse::<EngineSpec>().is_err());
+/// let spec: EngineSpec = "mcts:aggressive".parse().unwrap();
+/// assert_eq!(spec, EngineSpec::Mcts(&personality::AGGRESSIVE));
+/// assert_eq!(spec.to_string(), "mcts:aggressive");
+/// assert_eq!("alphabeta:balanced".parse::<EngineSpec>().unwrap().to_string(), "alphabeta");
+/// assert!("alphabeta:reckless".parse::<EngineSpec>().is_err());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -32,11 +45,18 @@ use crate::{AlphaBeta, Engine, RandomEngine};
 pub enum EngineSpec {
     /// [`RandomEngine`].
     Random,
-    /// [`AlphaBeta`] with default weights.
-    AlphaBeta,
+    /// [`AlphaBeta`] with the personality's weights.
+    AlphaBeta(&'static Personality),
+    /// [`Mcts`] with the personality's weights.
+    Mcts(&'static Personality),
 }
 
 impl EngineSpec {
+    /// `alphabeta` with the default personality.
+    pub const ALPHABETA: EngineSpec = EngineSpec::AlphaBeta(&personality::BALANCED);
+    /// `mcts` with the default personality.
+    pub const MCTS: EngineSpec = EngineSpec::Mcts(&personality::BALANCED);
+
     /// Builds a fresh engine. A [`RandomEngine`] gets
     /// [`RandomEngine::DEFAULT_SEED`].
     pub fn build(&self) -> Box<dyn Engine + Send> {
@@ -48,23 +68,37 @@ impl EngineSpec {
     pub fn build_with_seed(&self, seed: u64) -> Box<dyn Engine + Send> {
         match self {
             EngineSpec::Random => Box::new(RandomEngine::new(seed)),
-            EngineSpec::AlphaBeta => Box::new(AlphaBeta::new()),
+            EngineSpec::AlphaBeta(p) => Box::new(AlphaBeta::with_weights(p.weights)),
+            EngineSpec::Mcts(p) => Box::new(Mcts::with_weights(p.weights)),
         }
     }
 
-    /// The canonical string for this spec (what [`Display`](fmt::Display)
-    /// prints and [`FromStr`] accepts).
-    pub const fn as_str(&self) -> &'static str {
+    /// The engine name without the personality: `"random"`, `"alphabeta"`
+    /// or `"mcts"`.
+    pub const fn engine_name(&self) -> &'static str {
         match self {
             EngineSpec::Random => "random",
-            EngineSpec::AlphaBeta => "alphabeta",
+            EngineSpec::AlphaBeta(_) => "alphabeta",
+            EngineSpec::Mcts(_) => "mcts",
+        }
+    }
+
+    /// The personality, for engines that take one.
+    pub const fn personality(&self) -> Option<&'static Personality> {
+        match self {
+            EngineSpec::Random => None,
+            EngineSpec::AlphaBeta(p) | EngineSpec::Mcts(p) => Some(p),
         }
     }
 }
 
 impl fmt::Display for EngineSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.engine_name())?;
+        match self.personality() {
+            Some(p) if p.name != personality::BALANCED.name => write!(f, ":{}", p.name),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -87,10 +121,17 @@ impl fmt::Display for SpecError {
         match self {
             SpecError::Empty => f.write_str("empty engine spec"),
             SpecError::UnknownEngine(name) => {
-                write!(f, "unknown engine '{name}' (available: random, alphabeta)")
+                write!(
+                    f,
+                    "unknown engine '{name}' (available: random, alphabeta, mcts)"
+                )
             }
             SpecError::UnknownPersonality(name) => {
-                write!(f, "unknown personality '{name}' (available: none yet)")
+                write!(
+                    f,
+                    "unknown personality '{name}' (available: {})",
+                    personality::names()
+                )
             }
             SpecError::NoPersonalities(engine) => {
                 write!(f, "engine '{engine}' takes no personality")
@@ -112,15 +153,16 @@ impl FromStr for EngineSpec {
             Some((name, p)) => (name, Some(p)),
             None => (s, None),
         };
-        let spec = match name {
-            "random" => EngineSpec::Random,
-            "alphabeta" => EngineSpec::AlphaBeta,
-            _ => return Err(SpecError::UnknownEngine(name.to_owned())),
+        let lookup = |p: Option<&str>| match p {
+            None => Ok(personality::balanced()),
+            Some(p) => personality::find(p).ok_or_else(|| SpecError::UnknownPersonality(p.into())),
         };
-        match (spec, personality) {
-            (_, None) => Ok(spec),
-            (EngineSpec::AlphaBeta, Some(p)) => Err(SpecError::UnknownPersonality(p.to_owned())),
-            (_, Some(_)) => Err(SpecError::NoPersonalities(name.to_owned())),
+        match name {
+            "random" if personality.is_some() => Err(SpecError::NoPersonalities(name.into())),
+            "random" => Ok(EngineSpec::Random),
+            "alphabeta" => lookup(personality).map(EngineSpec::AlphaBeta),
+            "mcts" => lookup(personality).map(EngineSpec::Mcts),
+            _ => Err(SpecError::UnknownEngine(name.to_owned())),
         }
     }
 }
@@ -135,6 +177,6 @@ impl TryFrom<String> for EngineSpec {
 
 impl From<EngineSpec> for String {
     fn from(spec: EngineSpec) -> String {
-        spec.as_str().to_owned()
+        spec.to_string()
     }
 }

@@ -102,9 +102,9 @@ fn elo_edge_cases() {
 
 fn record(number: u32, a_is_white: bool, result: GameResult) -> GameRecord {
     let (white, black) = if a_is_white {
-        (EngineSpec::AlphaBeta, EngineSpec::Random)
+        (EngineSpec::ALPHABETA, EngineSpec::Random)
     } else {
-        (EngineSpec::Random, EngineSpec::AlphaBeta)
+        (EngineSpec::Random, EngineSpec::ALPHABETA)
     };
     GameRecord {
         number,
@@ -122,7 +122,7 @@ fn record(number: u32, a_is_white: bool, result: GameResult) -> GameRecord {
 
 fn config(games: u32, openings: Vec<Opening>) -> MatchConfig {
     MatchConfig {
-        engine_a: EngineSpec::AlphaBeta,
+        engine_a: EngineSpec::ALPHABETA,
         engine_b: EngineSpec::Random,
         limits_a: Limits::depth(2),
         limits_b: Limits::depth(1),
@@ -178,7 +178,7 @@ fn fen_opening(fen: &str) -> Opening {
 fn mate_comments_use_movers_pov() {
     // White mates in 1 (Ra8#).
     let mut c = config(2, vec![fen_opening("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")]);
-    c.engine_b = EngineSpec::AlphaBeta;
+    c.engine_b = EngineSpec::ALPHABETA;
     c.limits_b = Limits::depth(2);
     let g1 = play_game(&c, 1).unwrap();
     assert_eq!(g1.result, GameResult::WhiteWins);
@@ -309,7 +309,7 @@ fn pgn_tags_comments_and_order() {
 fn threefold_repetition_is_reported_as_rules_draw() {
     // Bare kings + rooks shuffle; deterministic depth-1 engines repeat.
     let mut c = config(2, vec![fen_opening("r3k3/8/8/8/8/8/8/R3K3 w - - 0 1")]);
-    c.engine_b = EngineSpec::AlphaBeta;
+    c.engine_b = EngineSpec::ALPHABETA;
     c.limits_a = Limits::depth(1);
     c.limits_b = Limits::depth(1);
     let records = run_match(&c, |_| {}).unwrap();
@@ -329,7 +329,7 @@ fn winning_side_avoids_repetition_with_history() {
     // K+Q vs K: with game history the winning engine must not walk into a
     // threefold repetition.
     let mut c = config(2, vec![fen_opening("8/8/8/4k3/8/8/8/3QK3 w - - 0 1")]);
-    c.engine_b = EngineSpec::AlphaBeta;
+    c.engine_b = EngineSpec::ALPHABETA;
     c.limits_a = Limits::depth(3);
     c.limits_b = Limits::depth(3);
     c.max_plies = 200;

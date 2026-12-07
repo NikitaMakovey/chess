@@ -32,11 +32,13 @@ use chess_core::{
     Bitboard, Color, Game, GameError, GameResult, Move, Outcome, OutcomeReason, PieceKind,
     Position, Square, san,
 };
-use engine::{EngineSpec, Limits, Thought};
+use engine::{EngineSpec, Limits, Personality, Thought, personality};
+use serde::{Deserialize, Serialize};
 use worker::ThinkRequest;
 
 /// Which side the human chooses to play in the top bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ColorChoice {
     /// Play White (move first).
     White,
@@ -60,7 +62,7 @@ impl ColorChoice {
 }
 
 /// The AI opponent of a game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Opponent {
     /// Which engine plays.
     pub engine: EngineSpec,
@@ -77,10 +79,63 @@ impl Opponent {
             _ => format!("{} (level {})", self.engine, self.level),
         }
     }
+
+    /// Parses a [label](Self::label) back (`"mcts:aggressive (level 4)"`,
+    /// `"random"`); `None` if it is not one. The random mover gets level 1.
+    pub fn from_label(label: &str) -> Option<Opponent> {
+        let (spec, level) = match label.strip_suffix(')') {
+            Some(rest) => {
+                let (spec, level) = rest.split_once(" (level ")?;
+                (spec, level.parse::<u8>().ok()?)
+            }
+            None => (label, 1),
+        };
+        let engine = spec.parse::<EngineSpec>().ok()?;
+        let has_level = engine != EngineSpec::Random;
+        if has_level != label.ends_with(')') || !(1..=Limits::MAX_LEVEL).contains(&level) {
+            return None;
+        }
+        Some(Opponent { engine, level })
+    }
+
+    /// The same opponent with the level clamped to `1..=10` (for settings
+    /// read from storage).
+    pub fn sanitized(self) -> Opponent {
+        Opponent {
+            level: self.level.clamp(1, Limits::MAX_LEVEL),
+            ..self
+        }
+    }
+
+    /// The same level and personality with another engine (`"random"`,
+    /// `"alphabeta"` or `"mcts"`); `None` for an unknown name. Switching
+    /// from the random mover picks the balanced personality.
+    pub fn with_engine_name(self, name: &str) -> Option<Opponent> {
+        let p = self.engine.personality().unwrap_or(&personality::BALANCED);
+        let engine = match name {
+            "random" => EngineSpec::Random,
+            "alphabeta" => EngineSpec::AlphaBeta(p),
+            "mcts" => EngineSpec::Mcts(p),
+            _ => return None,
+        };
+        Some(Opponent { engine, ..self })
+    }
+
+    /// The same engine with personality `p` (no change for the random
+    /// mover, which has none).
+    pub fn with_personality(self, p: &'static Personality) -> Opponent {
+        let engine = match self.engine {
+            EngineSpec::AlphaBeta(_) => EngineSpec::AlphaBeta(p),
+            EngineSpec::Mcts(_) => EngineSpec::Mcts(p),
+            other => other,
+        };
+        Opponent { engine, ..self }
+    }
 }
 
 /// Who plays one side of a game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Player {
     /// The person at the board.
     Human,
@@ -97,11 +152,21 @@ impl Player {
             Player::Engine(o) => o.label(),
         }
     }
+
+    /// Parses a [label](Self::label) back (as in a PGN `White`/`Black`
+    /// tag the app wrote); `None` if it is not one.
+    pub fn from_label(label: &str) -> Option<Player> {
+        if label == "Human" {
+            Some(Player::Human)
+        } else {
+            Opponent::from_label(label).map(Player::Engine)
+        }
+    }
 }
 
 /// The engine and level of the post-game analysis pass.
 pub const ANALYSIS_ENGINE: Opponent = Opponent {
-    engine: EngineSpec::AlphaBeta,
+    engine: EngineSpec::ALPHABETA,
     level: 5,
 };
 
@@ -229,6 +294,53 @@ impl GameState {
     pub fn watch(white: Opponent, black: Opponent, seed: u64) -> GameState {
         let players = [Player::Engine(white), Player::Engine(black)];
         GameState::with_players(players, Some(WATCH_MAX_PLIES), seed)
+    }
+
+    /// A game between `players` (one human and one engine, or two
+    /// engines); a game with two engines is adjudicated after
+    /// [`WATCH_MAX_PLIES`]. `None` if both are human.
+    pub fn for_players(players: [Player; 2], seed: u64) -> Option<GameState> {
+        match players {
+            [Player::Human, Player::Human] => None,
+            [Player::Engine(w), Player::Engine(b)] => Some(GameState::watch(w, b, seed)),
+            _ => Some(GameState::with_players(players, None, seed)),
+        }
+    }
+
+    /// The same players with `game` instead (a start position from a link,
+    /// or a game being resumed or replayed): the moves get their SAN and
+    /// no thinking; PGN comments stay in the game record (and are exported
+    /// again). The board shows the last position.
+    pub fn with_game(mut self, game: Game) -> GameState {
+        // One forward pass (`position_at` replays from the start each time).
+        let mut pos = *game.start_position();
+        self.sans = game
+            .moves()
+            .iter()
+            .map(|m| {
+                let text = san::to_san(&pos, m.mv);
+                pos.make_move(m.mv);
+                text
+            })
+            .collect();
+        self.thoughts = vec![None; game.ply_count()];
+        self.game = game;
+        self.analysis.clear();
+        self.selected = None;
+        self.promotion = None;
+        self.view_ply = None;
+        self.error = None;
+        self
+    }
+
+    /// White's and Black's player.
+    pub fn players(&self) -> [Player; 2] {
+        self.players
+    }
+
+    /// The seed engines that use randomness get in this game.
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     fn with_players(players: [Player; 2], max_plies: Option<usize>, seed: u64) -> GameState {
@@ -685,6 +797,12 @@ impl GameState {
     /// An adjudicated game is a draw with `Termination "adjudication"`, as
     /// in the arena.
     pub fn pgn(&self, date: &str) -> String {
+        self.pgn_with(date, true)
+    }
+
+    /// [`pgn`](Self::pgn), with or without the comments (share links leave
+    /// them out to stay short).
+    pub fn pgn_with(&self, date: &str, comments: bool) -> String {
         let mut game = self.game.clone();
         let adjudicated = self.status() == Status::Adjudicated;
         let result = if adjudicated {
@@ -714,11 +832,16 @@ impl GameState {
             let _ = game.set_tag("Termination", "adjudication");
         }
         for (ply, thought) in self.thoughts.iter().enumerate() {
-            if let Some(t) = thought {
+            // `ply` is a played ply (thoughts has one entry per ply).
+            if !comments {
+                let _ = game.set_comment(ply, None);
+            } else if let Some(t) = thought {
                 let comment = t.pgn_comment(Duration::from_millis(t.time_ms));
-                // `ply` is a played ply (thoughts has one entry per ply).
                 let _ = game.set_comment(ply, Some(comment));
             }
+        }
+        if !comments {
+            game.set_game_comment(None);
         }
         game.to_pgn()
     }
@@ -759,7 +882,7 @@ mod tests {
 
     fn ab(level: u8) -> Opponent {
         Opponent {
-            engine: EngineSpec::AlphaBeta,
+            engine: EngineSpec::ALPHABETA,
             level,
         }
     }
@@ -797,6 +920,91 @@ mod tests {
             level: 3,
         };
         assert_eq!(random.label(), "random");
+    }
+
+    #[test]
+    fn labels_parse_back() {
+        let agg = Opponent {
+            engine: EngineSpec::Mcts(&personality::AGGRESSIVE),
+            level: 7,
+        };
+        let random = Opponent {
+            engine: EngineSpec::Random,
+            level: 1,
+        };
+        for p in [
+            Player::Human,
+            Player::Engine(ab(5)),
+            Player::Engine(agg),
+            Player::Engine(random),
+        ] {
+            assert_eq!(Player::from_label(&p.label()), Some(p), "{}", p.label());
+        }
+        assert_eq!(agg.label(), "mcts:aggressive (level 7)");
+        for bad in [
+            "Carlsen",
+            "alphabeta",
+            "alphabeta (level 11)",
+            "alphabeta (level x)",
+            "random (level 3)",
+            "stockfish (level 3)",
+            "",
+        ] {
+            assert_eq!(Player::from_label(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn engine_and_personality_changes() {
+        let o = ab(4).with_personality(&personality::POSITIONAL);
+        assert_eq!(o.engine, EngineSpec::AlphaBeta(&personality::POSITIONAL));
+        let m = o.with_engine_name("mcts").unwrap();
+        assert_eq!(m.engine, EngineSpec::Mcts(&personality::POSITIONAL));
+        assert_eq!(m.level, 4);
+        let r = m.with_engine_name("random").unwrap();
+        assert_eq!(r.engine, EngineSpec::Random);
+        assert_eq!(r.with_personality(&personality::AGGRESSIVE), r);
+        assert_eq!(
+            r.with_engine_name("alphabeta").unwrap().engine,
+            EngineSpec::ALPHABETA
+        );
+        assert_eq!(r.with_engine_name("stockfish"), None);
+        let wild = Opponent { level: 0, ..ab(1) };
+        assert_eq!(wild.sanitized().level, 1);
+        assert_eq!(Opponent { level: 50, ..ab(1) }.sanitized().level, 10);
+    }
+
+    #[test]
+    fn games_from_a_position_or_a_record() {
+        assert!(GameState::for_players([Player::Human; 2], 1).is_none());
+        let w = GameState::for_players([Player::Engine(ab(1)), Player::Engine(ab(2))], 1).unwrap();
+        assert!(w.is_watch());
+        let mut g = Game::from_fen("4k3/8/8/8/8/8/4P3/4K3 b - - 0 1").unwrap();
+        g.push_san("Kd7").unwrap();
+        g.push_san("e4").unwrap();
+        let s = GameState::for_players([Player::Engine(ab(3)), Player::Human], 1)
+            .unwrap()
+            .with_game(g);
+        assert_eq!(s.san_moves(), ["Kd7", "e4"]);
+        assert_eq!(s.thoughts(), &[None, None]);
+        assert_eq!(s.mover(0), Color::Black);
+        assert_eq!(s.status(), Status::HumanToMove, "Black (the human) to move");
+        assert!(s.can_undo());
+        let pgn = s.pgn("2026.12.07");
+        assert!(pgn.contains("[SetUp \"1\"]"), "{pgn}");
+        assert!(pgn.contains("1... Kd7 2. e4"), "{pgn}");
+    }
+
+    #[test]
+    fn pgn_without_comments() {
+        let mut s = GameState::new(Color::White, ab(5), 1);
+        s.try_move(sq("e2"), sq("e4"));
+        let t = thought(&s, "e7e5", "Equal");
+        s.apply_ai_move(t).unwrap();
+        assert!(s.pgn_with("2026.12.07", true).contains("Equal"));
+        let bare = s.pgn_with("2026.12.07", false);
+        assert!(!bare.contains('{'), "{bare}");
+        assert!(bare.contains("1. e4 e5 *"), "{bare}");
     }
 
     #[test]

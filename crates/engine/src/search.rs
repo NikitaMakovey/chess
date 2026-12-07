@@ -100,6 +100,8 @@ pub(crate) struct Search<'a> {
     /// Triangular principal-variation table.
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
+    /// Ply at which the quiescence search returns the static evaluation.
+    qsearch_limit: usize,
 }
 
 impl<'a> Search<'a> {
@@ -133,6 +135,7 @@ impl<'a> Search<'a> {
             keys,
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
+            qsearch_limit: MAX_PLY - 1,
         }
     }
 
@@ -154,38 +157,13 @@ impl<'a> Search<'a> {
 
     /// Draw by the 50-move rule, insufficient material or repetition.
     fn is_draw(&self, pos: &Position) -> bool {
-        let clock = usize::from(pos.halfmove_clock());
-        if clock >= 100 {
-            // Checkmate on the 100th half-move still counts.
-            return !(pos.is_check() && !pos.has_legal_moves());
-        }
-        if pos.is_insufficient_material() {
-            return true;
-        }
-        let mut earlier = 0;
-        for index in self.earlier_occurrences(clock) {
-            // Inside the tree a single repetition is enough: the side that
-            // can repeat once can repeat again.
-            if index > self.root_index {
-                return true;
-            }
-            earlier += 1;
-            if earlier >= 2 {
-                return true;
-            }
-        }
-        false
+        is_draw(&self.keys, self.root_index, pos)
     }
 
     /// Indices in `keys` of earlier occurrences of the current position
     /// within the last `clock` half-moves (same side to move), newest first.
     fn earlier_occurrences(&self, clock: usize) -> impl Iterator<Item = usize> + '_ {
-        let n = self.keys.len() - 1;
-        let current = self.keys[n];
-        (4..=clock.min(n))
-            .step_by(2)
-            .map(move |back| n - back)
-            .filter(move |&index| self.keys[index] == current)
+        earlier_occurrences(&self.keys, clock)
     }
 
     /// Plays `mv` on `pos` and tracks the key for repetition detection.
@@ -406,6 +384,18 @@ impl<'a> Search<'a> {
         best
     }
 
+    /// Quiescence search of `pos` with a full window, from the side to
+    /// move's point of view, at most `max_plies` deep (the static
+    /// evaluation is used beyond): the leaf evaluation of
+    /// [`Mcts`](crate::Mcts). The result is meaningless if
+    /// [`stopped`](Self::stopped) is set.
+    pub fn quiesce(&mut self, pos: &mut Position, max_plies: usize) -> i32 {
+        self.qsearch_limit = max_plies.min(MAX_PLY - 1);
+        let score = self.qsearch(pos, -INF, INF, 0);
+        self.qsearch_limit = MAX_PLY - 1;
+        score
+    }
+
     /// Quiescence search: resolves captures (and queen promotions) so the
     /// static evaluation is only trusted in quiet positions.
     fn qsearch(&mut self, pos: &mut Position, mut alpha: i32, beta: i32, ply: usize) -> i32 {
@@ -414,7 +404,7 @@ impl<'a> Search<'a> {
             return 0;
         }
         self.nodes += 1;
-        if ply >= MAX_PLY - 1 {
+        if ply >= self.qsearch_limit {
             return evaluate(pos, self.weights);
         }
 
@@ -470,6 +460,46 @@ impl<'a> Search<'a> {
         }
         best
     }
+}
+
+/// Draw by the 50-move rule, insufficient material or repetition, for the
+/// position `pos` whose key is the last entry of `keys` (the game history,
+/// then the search path). A position repeating one after the root
+/// (`index > root_index`) is a draw at once; one repeating only positions
+/// up to the root needs a real threefold repetition.
+pub(crate) fn is_draw(keys: &[u64], root_index: usize, pos: &Position) -> bool {
+    let clock = usize::from(pos.halfmove_clock());
+    if clock >= 100 {
+        // Checkmate on the 100th half-move still counts.
+        return !(pos.is_check() && !pos.has_legal_moves());
+    }
+    if pos.is_insufficient_material() {
+        return true;
+    }
+    let mut earlier = 0;
+    for index in earlier_occurrences(keys, clock) {
+        // Inside the tree a single repetition is enough: the side that
+        // can repeat once can repeat again.
+        if index > root_index {
+            return true;
+        }
+        earlier += 1;
+        if earlier >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Indices in `keys` of earlier occurrences of its last entry within the
+/// last `clock` half-moves (same side to move), newest first.
+fn earlier_occurrences(keys: &[u64], clock: usize) -> impl Iterator<Item = usize> + '_ {
+    let n = keys.len().saturating_sub(1);
+    let current = keys.get(n).copied();
+    (4..=clock.min(n))
+        .step_by(2)
+        .map(move |back| n - back)
+        .filter(move |&index| keys.get(index).copied() == current)
 }
 
 /// Mate distance in moves for a search score, if it is a mate score:

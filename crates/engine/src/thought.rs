@@ -21,9 +21,11 @@ pub struct Thought {
     /// mates, negative if it gets mated. `Some(0)` if the side to move is
     /// already checkmated.
     pub mate_in: Option<i32>,
-    /// Depth (plies) of the last completed iteration.
+    /// Depth (plies) of the last completed iteration; for
+    /// [`Mcts`](crate::Mcts) the deepest tree node reached by selection.
     pub depth: u8,
-    /// Nodes searched (main search plus quiescence).
+    /// Nodes searched (main search plus quiescence); for
+    /// [`Mcts`](crate::Mcts) the number of iterations (playouts).
     pub nodes: u64,
     /// Elapsed time in milliseconds.
     pub time_ms: u64,
@@ -33,7 +35,8 @@ pub struct Thought {
     pub principal_variation: Vec<Move>,
     /// Candidate moves with exact scores and template reasons (see
     /// [`explain`](crate::explain)): the chosen move first, then the
-    /// runner-up root moves best first. Only in the final thought of a
+    /// runner-up root moves best first ([`Mcts`](crate::Mcts): the most
+    /// visited root moves, by visits, with visit counts and win rates). Only in the final thought of a
     /// search with at least one completed iteration; empty in streamed
     /// updates. Runner-ups whose re-search hit a limit are left out.
     pub candidates: Vec<Candidate>,

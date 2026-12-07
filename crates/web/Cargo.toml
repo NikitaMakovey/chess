@@ -14,17 +14,32 @@ engine = { workspace = true }
 worker = { workspace = true }
 leptos = { version = "0.8.23", features = ["csr"] }
 console_error_panic_hook = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Share links: raw DEFLATE (pure Rust, builds for wasm) + base64url for
+# `#pgn=`, and percent-encoding for `#fen=` and the query string.
+miniz_oxide = "0.9"
+base64 = "0.23"
+percent-encoding = "2"
+wasm-bindgen-futures = "0.4"
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
 web-sys = { workspace = true, features = [
     "Blob",
     "BlobPropertyBag",
+    "Clipboard",
     "DomRect",
     "Element",
+    "HashChangeEvent",
+    "History",
     "HtmlAnchorElement",
     "KeyboardEvent",
+    "Location",
+    "Navigator",
     "PointerEvent",
+    "Storage",
     "Url",
+    "Window",
 ] }
 
 [lints]

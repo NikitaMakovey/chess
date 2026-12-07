@@ -250,6 +250,16 @@ button.icon { min-width: 4.2rem; padding: 0.3rem 0.6rem; }
 .banner.error { border-color: var(--danger); flex-direction: column; align-items: flex-start; }
 .banner.error strong { color: var(--danger); }
 .banner.history { justify-content: space-between; background: var(--panel-2); }
+
+/* Page-URL errors and the share-link fallback, above the board. */
+.banner.notice { margin: 0.75rem 1rem 0; flex-wrap: wrap; }
+.link-box { width: 100%; font: inherit; font-size: 0.85rem; padding: 0.4rem; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }
+.toast {
+  position: fixed; bottom: 1.5rem; left: 50%; transform: translateX(-50%); z-index: 20;
+  padding: 0.6rem 1.1rem; border-radius: var(--radius); background: var(--accent);
+  color: var(--accent-ink); font-weight: 600; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
 .pulse {
   width: 0.6rem;
   height: 0.6rem;
@@ -287,6 +297,7 @@ button.icon { min-width: 4.2rem; padding: 0.3rem 0.6rem; }
 .move-list li:nth-child(even) { background: rgba(255, 255, 255, 0.025); }
 .move-list li.empty { display: block; color: var(--muted); padding: 0.5rem 0.9rem; }
 .move-list .num { color: var(--muted); padding-left: 0.4rem; }
+.move-list .ply-gap { color: var(--muted); padding: 0.25rem 0.5rem; }
 .ply { background: transparent; border-color: transparent; text-align: left; padding: 0.25rem 0.5rem; }
 .ply:hover:not(:disabled) { background: var(--panel-2); }
 .ply.current, .ply.current:hover:not(:disabled) { background: var(--accent); color: var(--accent-ink); font-weight: 600; }

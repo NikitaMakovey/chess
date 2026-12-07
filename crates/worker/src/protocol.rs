@@ -121,7 +121,7 @@ mod tests {
                 id: 42,
                 fen: Position::startpos().to_fen(),
                 history: vec![1, u64::MAX, 0xDEAD_BEEF],
-                engine: EngineSpec::AlphaBeta,
+                engine: EngineSpec::ALPHABETA,
                 limits: Limits::for_level(7),
                 seed: 123,
             }),

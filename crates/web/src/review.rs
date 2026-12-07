@@ -233,7 +233,7 @@ mod tests {
 
     fn ab() -> Opponent {
         Opponent {
-            engine: EngineSpec::AlphaBeta,
+            engine: EngineSpec::ALPHABETA,
             level: 2,
         }
     }

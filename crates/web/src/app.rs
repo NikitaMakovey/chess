@@ -2,13 +2,21 @@
 //! drivers for Play mode, Watch mode and the post-game analysis pass, and
 //! the components around the board (top bar, status banner, move list,
 //! controls).
+//!
+//! On load the app reads the page URL (see [`crate::share`]); if it names
+//! a game, position or settings, they win, and the URL is then cleared
+//! from the address bar so that a reload resumes the game as played since.
+//! Otherwise it restores the settings and the unfinished game from
+//! `localStorage` (see [`crate::storage`]). A `hashchange` (a link pasted
+//! into the address bar of the open app) is read the same way.
 
 use core::time::Duration;
 
-use chess_core::Color;
-use engine::{EngineSpec, Limits, Thought};
+use chess_core::{Color, Game};
+use engine::{EngineSpec, Limits, Thought, personality};
 use leptos::ev;
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
 use worker::{FromWorker, ThinkRequest};
 
 use crate::board::{Board, PromotionPicker};
@@ -16,16 +24,19 @@ use crate::browser;
 use crate::engine_client::EngineClient;
 use crate::graph::EvalGraph;
 use crate::model::{
-    ANALYSIS_ENGINE, Action, AnalysisScope, ColorChoice, GameState, Opponent, Status,
+    ANALYSIS_ENGINE, Action, AnalysisScope, ColorChoice, GameState, Opponent, Player, Status,
     WATCH_MAX_PLIES, outcome_text,
 };
 use crate::panel::ThinkingPanel;
 use crate::review::{self, EvalPoint, Judgement};
+use crate::share::{self, Start};
+use crate::storage::{self, SavedGame, SavedSettings};
 use crate::thinking::{self, ShownThought};
 use crate::watch::{Phase, Speed, WatchControl};
 
 /// The two screens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// Human against an engine.
     Play,
@@ -34,7 +45,7 @@ pub enum Mode {
 }
 
 /// Settings chosen in the top bar; they apply from the next new game.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// Play mode: the human's side.
     pub color: ColorChoice,
@@ -102,6 +113,15 @@ pub struct AppCtx {
     pub reviewing: RwSignal<bool>,
     /// The post-game analysis pass.
     pub analysis: RwSignal<AnalysisProgress>,
+    /// What was wrong with the page URL (bad FEN, PGN or settings), shown
+    /// until dismissed.
+    pub url_error: RwSignal<Option<String>>,
+    /// A short confirmation ("Link copied"), shown for a moment.
+    pub toast: RwSignal<Option<String>>,
+    /// Counts toasts, so an older toast's timer does not hide a newer one.
+    toast_id: StoredValue<u32>,
+    /// A share link the clipboard refused, shown for copying by hand.
+    pub link_fallback: RwSignal<Option<String>>,
     /// White's engine, Black's engine, and the analysis engine: each its
     /// own worker, so each keeps its own memory across the game.
     clients: StoredValue<Vec<EngineClient>, LocalStorage>,
@@ -121,7 +141,7 @@ impl AppCtx {
 
     fn new() -> AppCtx {
         let ab = |level| Opponent {
-            engine: EngineSpec::AlphaBeta,
+            engine: EngineSpec::ALPHABETA,
             level,
         };
         let settings = Settings {
@@ -177,6 +197,10 @@ impl AppCtx {
             watch,
             reviewing,
             analysis: RwSignal::new(AnalysisProgress::default()),
+            url_error: RwSignal::new(None),
+            toast: RwSignal::new(None),
+            toast_id: StoredValue::new(0),
+            link_fallback: RwSignal::new(None),
             clients: StoredValue::new_local(Vec::new()),
             generation: StoredValue::new(0),
             analysis_ply: StoredValue::new(None),
@@ -246,6 +270,7 @@ impl AppCtx {
                 s.set_error(e);
             }
         });
+        self.save_game();
         if self.mode.get_untracked() == Mode::Watch {
             self.watch.update(|w| w.move_played(browser::now_ms()));
             // Positions the random mover played from have no score.
@@ -258,6 +283,7 @@ impl AppCtx {
     /// thinks.
     pub fn after(&self, action: Action) {
         if action == Action::Moved {
+            self.save_game();
             self.pump();
         }
     }
@@ -295,39 +321,214 @@ impl AppCtx {
 
     /// Starts a new game of the current mode with the current settings.
     pub fn new_game(&self) {
+        self.start_game(None, None);
+    }
+
+    /// Starts a game of the current mode with the current settings: from
+    /// the standard position, or `start` (a position, or a game to go on
+    /// with, shown at its last position). In Play mode `human` overrides
+    /// the color setting. A Watch game that already has moves starts
+    /// paused, so it can be replayed first.
+    fn start_game(&self, start: Option<Game>, human: Option<Color>) {
+        let settings = self.settings.get_untracked();
+        let state = match self.mode.get_untracked() {
+            Mode::Play => {
+                let human = human.unwrap_or_else(|| settings.color.resolve(browser::coin()));
+                self.flipped.set(human == Color::Black);
+                GameState::new(human, settings.opponent, browser::random_u64())
+            }
+            Mode::Watch => {
+                self.flipped.set(false);
+                GameState::watch(settings.white, settings.black, browser::random_u64())
+            }
+        };
+        let state = match start {
+            Some(game) => state.with_game(game),
+            None => state,
+        };
+        self.load_state(state, settings);
+    }
+
+    /// Makes `state` the current game (new, linked or restored), played
+    /// with `settings`, and starts the engines as due.
+    fn load_state(&self, state: GameState, settings: Settings) {
         self.generation.update_value(|g| *g = g.wrapping_add(1));
         self.clients
             .with_value(|cs| cs.iter().for_each(EngineClient::new_game));
-        let settings = self.settings.get_untracked();
         self.game_settings.set(settings);
         self.live_thought.set(None);
         self.reviewing.set(false);
         self.analysis.set(AnalysisProgress::default());
         self.analysis_ply.set_value(None);
-        match self.mode.get_untracked() {
-            Mode::Play => {
-                let human = settings.color.resolve(browser::coin());
-                self.flipped.set(human == Color::Black);
-                self.state.set(GameState::new(
-                    human,
-                    settings.opponent,
-                    browser::random_u64(),
-                ));
-            }
-            Mode::Watch => {
-                self.flipped.set(false);
-                self.state.set(GameState::watch(
-                    settings.white,
-                    settings.black,
-                    browser::random_u64(),
-                ));
-                self.watch.update(|w| {
-                    w.reset();
+        let fresh = state.game().ply_count() == 0;
+        self.mode.set(if state.is_watch() {
+            Mode::Watch
+        } else {
+            Mode::Play
+        });
+        self.state.set(state);
+        if self.mode.get_untracked() == Mode::Watch {
+            self.watch.update(|w| {
+                w.reset();
+                if fresh {
                     w.play();
-                });
-            }
+                } else {
+                    w.pause();
+                }
+            });
+            self.pump_analysis();
         }
+        self.save_game();
         self.pump();
+    }
+
+    // ----- links and storage ---------------------------------------------
+
+    /// Saves the game (or forgets it once it is over).
+    fn save_game(&self) {
+        let (y, m, d) = browser::today();
+        let saved = self
+            .state
+            .with_untracked(|s| SavedGame::of(s, &format!("{y:04}.{m:02}.{d:02}")));
+        match saved {
+            Some(g) => browser::save(storage::GAME_KEY, &g.to_json()),
+            None => browser::forget(storage::GAME_KEY),
+        }
+    }
+
+    /// On load: the saved settings, then the page URL if it says anything,
+    /// else the saved unfinished game, else a new game.
+    fn restore(&self) {
+        if let Some(saved) = browser::load(storage::SETTINGS_KEY)
+            .as_deref()
+            .and_then(SavedSettings::from_json)
+        {
+            self.mode.set(saved.mode);
+            self.settings.set(saved.settings);
+            self.watch.update(|w| w.set_speed(saved.speed));
+            self.flipped.set(saved.flipped);
+        }
+        if self.open_url() {
+            return;
+        }
+        let flipped = self.flipped.get_untracked();
+        match browser::load(storage::GAME_KEY)
+            .as_deref()
+            .and_then(SavedGame::restore)
+        {
+            Some(state) => {
+                let mut settings = self.settings.get_untracked();
+                match state.players() {
+                    [Player::Engine(w), Player::Engine(b)] => {
+                        settings.white = w;
+                        settings.black = b;
+                    }
+                    [Player::Human, Player::Engine(o)] | [Player::Engine(o), Player::Human] => {
+                        settings.opponent = o;
+                    }
+                    [Player::Human, Player::Human] => {}
+                }
+                self.load_state(state, settings);
+                self.flipped.set(flipped);
+            }
+            None => self.new_game(),
+        }
+    }
+
+    /// Reads the page URL: settings in the query, a position or a game in
+    /// the fragment (see [`crate::share`]). Returns false if it names no
+    /// known parameter and no valid fragment (e.g. only `?fbclid=`), so the
+    /// saved game is kept. Errors are shown in a banner (the parts that
+    /// parsed still apply), and the URL is cleared once read.
+    pub fn open_url(&self) -> bool {
+        let (search, hash) = browser::url_parts();
+        let search = search.trim_start_matches('?');
+        let hash = hash.trim_start_matches('#');
+        if search.is_empty() && hash.is_empty() {
+            return false;
+        }
+        browser::clear_url();
+        let (query, mut errors) = share::parse_query(search);
+        let start = share::parse_fragment(hash).unwrap_or_else(|e| {
+            errors.push(e);
+            None
+        });
+        self.url_error
+            .set((!errors.is_empty()).then(|| errors.join("; ")));
+        if query.is_empty() && start.is_none() {
+            return false;
+        }
+        let (mode, settings) = (self.mode.get_untracked(), self.settings.get_untracked());
+        let launch = share::launch(mode, settings, &query, start.clone()).or_else(|e| {
+            errors.push(e);
+            share::launch(mode, settings, &share::Query::default(), start)
+        });
+        self.url_error
+            .set((!errors.is_empty()).then(|| errors.join("; ")));
+        match launch {
+            Ok(l) => {
+                self.mode.set(l.mode);
+                self.settings.set(l.settings);
+                self.start_game(l.start.map(Start::into_game), l.human);
+            }
+            Err(_) => self.new_game(),
+        }
+        true
+    }
+
+    /// Saves the settings whenever they change.
+    fn save_settings_on_change(&self) {
+        let ctx = *self;
+        let speed = Memo::new(move |_| ctx.watch.with(WatchControl::speed));
+        Effect::new(move |_| {
+            let saved = SavedSettings {
+                mode: ctx.mode.get(),
+                settings: ctx.settings.get(),
+                speed: speed.get(),
+                flipped: ctx.flipped.get(),
+            };
+            browser::save(storage::SETTINGS_KEY, &saved.to_json());
+        });
+    }
+
+    /// Copies a link to the current game (players in the query, the game
+    /// as compressed PGN in the fragment) and confirms with a toast; if
+    /// the clipboard refuses, shows the link instead.
+    pub fn copy_link(&self) {
+        let (y, m, d) = browser::today();
+        let link = self.state.with_untracked(|s| {
+            let pgn = s.pgn_with(&format!("{y:04}.{m:02}.{d:02}"), false);
+            share::share_link(&browser::page_base(), s.players(), s.game(), &pgn)
+        });
+        let ctx = *self;
+        leptos::task::spawn_local(async move {
+            match browser::copy_text(&link).await {
+                Ok(()) => {
+                    ctx.link_fallback.set(None);
+                    ctx.show_toast("Link copied");
+                }
+                Err(e) => {
+                    leptos::logging::warn!("clipboard: {e:?}");
+                    ctx.link_fallback.set(Some(link));
+                }
+            }
+        });
+    }
+
+    /// Shows `text` for 2 s; a newer toast restarts the time.
+    fn show_toast(&self, text: &str) {
+        let id = self.toast_id.get_value().wrapping_add(1);
+        self.toast_id.set_value(id);
+        self.toast.set(Some(text.to_owned()));
+        let (toast, toast_id) = (self.toast, self.toast_id);
+        set_timeout(
+            move || {
+                if toast_id.get_value() == id {
+                    toast.set(None);
+                }
+            },
+            Duration::from_millis(2000),
+        );
     }
 
     /// Switches between Play and Watch (starting a new game).
@@ -368,6 +569,7 @@ impl AppCtx {
         self.state.update(|s| {
             s.undo();
         });
+        self.save_game();
         self.pump();
     }
 
@@ -472,7 +674,11 @@ impl AppCtx {
 pub fn App() -> impl IntoView {
     let ctx = AppCtx::new();
     provide_context(ctx);
-    ctx.pump();
+    ctx.restore();
+    ctx.save_settings_on_change();
+    let _ = window_event_listener(ev::hashchange, move |_| {
+        ctx.open_url();
+    });
 
     // ←/→ step through the moves (not while a form control has focus or
     // the promotion picker is open); Escape closes the promotion picker.
@@ -506,6 +712,7 @@ pub fn App() -> impl IntoView {
     view! {
         <div class="app">
             <TopBar />
+            <Notices />
             <main class="play" class:analysis=move || analysis_view.get()>
                 <section class="board-col" aria-label="Board">
                     <div class="board-wrap">
@@ -543,7 +750,8 @@ fn level_options() -> impl IntoView {
         .collect_view()
 }
 
-/// Engine and level selects for one engine setting.
+/// Engine, personality and level selects for one engine setting (the
+/// random mover has neither personality nor levels).
 #[component]
 fn EnginePicker(
     /// The visible label ("Engine", "White", ...).
@@ -554,12 +762,25 @@ fn EnginePicker(
     set: Callback<Opponent>,
 ) -> impl IntoView {
     let set_engine = move |ev: ev::Event| {
-        if let Ok(engine) = event_target_value(&ev).parse::<EngineSpec>() {
-            set.run(Opponent {
-                engine,
-                ..get.get_untracked()
-            });
+        if let Some(o) = get
+            .get_untracked()
+            .with_engine_name(&event_target_value(&ev))
+        {
+            set.run(o);
         }
+    };
+    let set_personality = move |ev: ev::Event| {
+        if let Some(p) = personality::find(&event_target_value(&ev)) {
+            set.run(get.get_untracked().with_personality(p));
+        }
+    };
+    let is_random = move || get.get().engine == EngineSpec::Random;
+    let personality_name = move || {
+        get.get()
+            .engine
+            .personality()
+            .map_or("", |p| p.name)
+            .to_owned()
     };
     let set_level = move |ev: ev::Event| {
         if let Ok(level) = event_target_value(&ev).parse::<u8>() {
@@ -574,18 +795,34 @@ fn EnginePicker(
             <span class="picker-label">{label}</span>
             <select
                 aria-label=format!("{label} engine")
-                prop:value=move || get.get().engine.to_string()
+                prop:value=move || get.get().engine.engine_name()
                 on:change=set_engine
             >
                 <option value="alphabeta">"alphabeta"</option>
+                <option value="mcts">"mcts"</option>
                 <option value="random">"random"</option>
             </select>
+            <Show when=move || !is_random()>
+                <select
+                    aria-label=format!("{label} personality")
+                    title=move || {
+                        get.get().engine.personality().map_or("", |p| p.description).to_owned()
+                    }
+                    prop:value=personality_name
+                    on:change=set_personality
+                >
+                    {personality::ALL
+                        .iter()
+                        .map(|p| view! { <option value=p.name title=p.description>{p.name}</option> })
+                        .collect_view()}
+                </select>
+            </Show>
             <select
                 aria-label=format!("{label} level")
                 title="Level"
                 prop:value=move || get.get().level.to_string()
                 on:change=set_level
-                disabled=move || get.get().engine == EngineSpec::Random
+                disabled=is_random
             >
                 {level_options()}
             </select>
@@ -918,6 +1155,32 @@ fn StatusBanner() -> impl IntoView {
     }
 }
 
+/// The page-URL error banner, the share-link fallback and the toast.
+#[component]
+fn Notices() -> impl IntoView {
+    let ctx = AppCtx::get();
+    view! {
+        {move || ctx.url_error.get().map(|message| view! {
+            <div class="banner error notice" role="alert">
+                <strong>"Could not open the link"</strong>
+                <span>{message}</span>
+                <button type="button" on:click=move |_| ctx.url_error.set(None)>"Dismiss"</button>
+            </div>
+        })}
+        {move || ctx.link_fallback.get().map(|link| view! {
+            <div class="banner notice" role="status">
+                <strong>"Copy this link"</strong>
+                <span class="hint">"The clipboard is not available; select the link and copy it."</span>
+                <input class="link-box" type="text" readonly prop:value=link aria-label="Share link" />
+                <button type="button" on:click=move |_| ctx.link_fallback.set(None)>"Close"</button>
+            </div>
+        })}
+        {move || ctx.toast.get().map(|text| view! {
+            <div class="toast" role="status" aria-live="polite">{text}</div>
+        })}
+    }
+}
+
 /// One move in the list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MoveCell {
@@ -941,6 +1204,10 @@ fn MoveList() -> impl IntoView {
     let shown = ctx.shown_ply;
     let first_black = Memo::new(move |_| {
         state.with(|s| s.game().start_position().side_to_move() == Color::Black)
+    });
+    // Move numbers continue the start position's (a FEN may start at 30).
+    let first_number = Memo::new(move |_| {
+        state.with(|s| usize::from(s.game().start_position().fullmove_number().max(1)))
     });
     let live = Memo::new(move |_| state.with(GameState::is_live));
     let list_ref = NodeRef::<leptos::html::Ol>::new();
@@ -974,7 +1241,12 @@ fn MoveList() -> impl IntoView {
         let offset = usize::from(first_black.get());
         sans.with(|sans| {
             marks.with(|marks| {
-                let total = sans.len() + offset;
+                // No rows (not an empty "1.") before the first move.
+                let total = if sans.is_empty() {
+                    0
+                } else {
+                    sans.len() + offset
+                };
                 (0..total.div_ceil(2))
                     .map(|row| {
                         let cell = |slot: usize| {
@@ -1050,9 +1322,15 @@ fn MoveList() -> impl IntoView {
                     each=move || rows.get()
                     key=|row| row.clone()
                     children=move |(row, white, black)| {
+                        // Black moved first: "1... Kd7", with a gap where
+                        // White's move would be.
+                        let gap = (white.is_none() && black.is_some()).then(|| view! {
+                            <span class="ply-gap" aria-hidden="true">"…"</span>
+                        });
                         view! {
                             <li>
-                                <span class="num">{row + 1}"."</span>
+                                <span class="num">{move || first_number.get() + row}"."</span>
+                                {gap}
                                 {cell_view(white)}
                                 {cell_view(black)}
                             </li>
@@ -1096,6 +1374,13 @@ fn Controls() -> impl IntoView {
             </Show>
             <button type="button" on:click=move |_| ctx.flipped.update(|f| *f = !*f)>
                 "Flip board"
+            </button>
+            <button
+                type="button"
+                title="Copy a link that opens this game with these players"
+                on:click=move |_| ctx.copy_link()
+            >
+                "Copy link"
             </button>
             <button type="button" on:click=move |_| ctx.export_pgn()>"Export PGN"</button>
         </div>

@@ -6,8 +6,13 @@
 //!   [`Limits`], streams progress as [`Thought`]s and returns its final one.
 //! * [`AlphaBeta`]: classical negamax alpha-beta with iterative deepening,
 //!   quiescence search, a transposition table and killer moves.
+//! * [`Mcts`]: Monte Carlo tree search (UCT) with a quiescence-search leaf
+//!   evaluation; its candidates show visit counts and win rates.
 //! * [`RandomEngine`]: a seeded uniformly random mover (a baseline).
-//! * [`EngineSpec`]: builds an engine from a string such as `"alphabeta"`.
+//! * [`personality`]: named evaluation weight presets (`aggressive`,
+//!   `positional`, ...).
+//! * [`EngineSpec`]: builds an engine from a string such as `"alphabeta"`
+//!   or `"mcts:aggressive"`.
 //! * [`eval`]: a tapered, hand-written evaluation whose score can be broken
 //!   down into named terms ([`eval::breakdown`]).
 //! * [`explain`]: templates that turn search data into the [`Thought`]'s
@@ -37,7 +42,9 @@ mod alphabeta;
 pub mod eval;
 pub mod explain;
 mod limits;
+pub mod mcts;
 mod ordering;
+pub mod personality;
 mod pst;
 mod random;
 mod search;
@@ -48,6 +55,8 @@ mod tt;
 pub use alphabeta::{AlphaBeta, DEFAULT_DEPTH};
 pub use eval::{Weights, breakdown, evaluate};
 pub use limits::{Limits, StopFlag};
+pub use mcts::Mcts;
+pub use personality::Personality;
 pub use random::RandomEngine;
 pub use search::MATE;
 pub use spec::{EngineSpec, SpecError};

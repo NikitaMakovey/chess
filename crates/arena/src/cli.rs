@@ -22,8 +22,9 @@ pub const DEFAULT_LEVEL: u8 = 5;
 #[derive(Debug, Parser)]
 #[command(name = "arena", version)]
 pub struct Cli {
-    /// Engine A: random, alphabeta or alphabeta:<personality>. Plays White in
-    /// odd-numbered games.
+    /// Engine A: random, alphabeta[:<personality>] or mcts[:<personality>]
+    /// (personalities: balanced, aggressive, positional, materialist).
+    /// Plays White in odd-numbered games.
     #[arg(long, value_name = "SPEC")]
     pub white: EngineSpec,
 
@@ -238,10 +239,11 @@ mod tests {
         assert!(with(&["--concurrency", "0"]).is_err());
         assert!(with(&["--time", "fast"]).is_err());
         assert!(parse(&["--white", "alphabeta"]).is_err());
-        let err = parse(&["--white", "alphabeta:aggressive", "--black", "random"]).unwrap_err();
+        let err = parse(&["--white", "alphabeta:reckless", "--black", "random"]).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("unknown personality 'aggressive' (available: none yet)"),
+            err.to_string().contains(
+                "unknown personality 'reckless' (available: balanced, aggressive, positional, materialist)"
+            ),
             "{err}"
         );
         let cli = with(&["--openings", "/nonexistent/book.txt"]).unwrap();
