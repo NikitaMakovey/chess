@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/chess-core"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+# `clippy::unwrap_used` / `expect_used` / `panic` are denied for library code
+# via a `cfg_attr(not(test), ...)` in each crate root, so tests may unwrap.
+
+# Deep perft runs inside `cargo test`; optimise the rules library even in
+# debug/test builds so the suite finishes in seconds.
+[profile.test]
+opt-level = 3
+
+[profile.dev.package.chess-core]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
