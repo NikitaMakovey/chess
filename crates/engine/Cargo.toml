@@ -1,0 +1,19 @@
+[package]
+name = "engine"
+version = "0.1.0"
+description = "Chess engines (alpha-beta, random) with an explainable evaluation."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chess-core = { workspace = true }
+serde = { workspace = true }
+web-time = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

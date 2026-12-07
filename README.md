@@ -5,21 +5,21 @@ an AI or watch two AIs play each other while the UI shows *how each one thinks*:
 broken down by term, the candidate moves it rejected and why, the line it expects, and how
 it reads its opponent. The point is explainability, not playing strength.
 
-> **Status:** milestone 1 of 6 is done: the workspace and the `chess-core` rules library.
-> The engine, arena, web UI and worker come in later milestones.
+> **Status:** milestone 1 of 6 is done (the `chess-core` rules library); milestone 2 (the
+> `engine` crate) is in progress. The arena, web UI and worker come in later milestones.
 
 ## Workspace
 
 ```
 chess/
 ├─ crates/
-│  └─ chess-core/   # rules only: no UI, no engine. Pure, deterministic, wasm-compatible
+│  ├─ chess-core/   # rules only: no UI, no engine. Pure, deterministic, wasm-compatible
+│  └─ engine/       # Engine trait, Thought, eval with breakdown, alpha-beta, random
 ├─ .github/workflows/ci.yml
 └─ README.md
 ```
 
-Planned: `engine` (Engine trait, eval with breakdown, alpha-beta, MCTS, `Thought`),
-`arena` (native engine-vs-engine CLI), `web` (Leptos CSR app), `worker` (Web Worker entry).
+Planned: `arena` (native engine-vs-engine CLI), `web` (Leptos CSR app), `worker` (Web Worker entry).
 
 ## chess-core
 
@@ -38,6 +38,20 @@ Planned: `engine` (Engine trait, eval with breakdown, alpha-beta, MCTS, `Thought
 
 Library code denies `unwrap`/`expect`/`panic` (`clippy`), and fuzz tests check that FEN, SAN,
 UCI and PGN parsers return errors instead of panicking on hostile input.
+
+## engine
+
+| Module | What it does |
+|---|---|
+| `lib` | `Engine` trait: `think(pos, limits, on_update) -> Thought`, `set_history`, `new_game`, `stop_flag` |
+| `limits` | `Limits { max_depth, max_time_ms, max_nodes }`, `Limits::for_level(1..=10)`, `StopFlag` |
+| `thought` | `Thought`, `EvalTerm`, `Candidate` (serde) |
+| `eval`, `pst` | Tapered evaluation with a per-term breakdown (material, piece placement, mobility, king safety, pawn structure, bishop pair, rook on open file) and percentage `Weights` |
+| `search`, `tt`, `ordering` | Fail-soft negamax alpha-beta, quiescence, check extension, repetition (in-tree 2-fold, game-history 3-fold) / 50-move / insufficient-material draws; transposition table (16 MB default); TT move, MVV-LVA, killers |
+| `alphabeta`, `random` | `AlphaBeta` (iterative deepening, streams a `Thought` per iteration) and `RandomEngine` (seeded) |
+| `explain` | Template explanations built from search data: candidate reasons (term deltas along each line, material lost, mates, checks, threats), one-line summary, opponent read; shared term-to-phrase mapping |
+
+Time is read through `web-time`, since `std::time::Instant` panics on `wasm32-unknown-unknown`.
 
 ## Running locally
 
